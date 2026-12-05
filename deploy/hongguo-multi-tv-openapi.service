@@ -1,0 +1,27 @@
+[Unit]
+Description=Hongguo Multi-TV Unified OpenAPI Server (7 Platforms)
+After=network-online.target hongguotv-api.service hongguotv-account-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hongguoapi
+Group=hongguoapi
+WorkingDirectory=/opt/hongguo-multi-tv-openapi
+# Store HONGGUO_API_KEY (and optional MULTI_TV_PROXY_URL / MULTI_TV_EXTERNAL_BASE_URL)
+# in /etc/hongguo-multi-tv-openapi.env (root:hongguoapi 0640, never committed to git).
+EnvironmentFile=/etc/hongguo-multi-tv-openapi.env
+ExecStart=/opt/hongguo-multi-tv-openapi/hongguo-multi-tv-openapi \
+  --listen 127.0.0.1 \
+  --port 18871 \
+  --data-dir /var/lib/hongguo-multi-tv/data \
+  --cache-dir /var/lib/hongguo-multi-tv/cache \
+  --hongguo-base http://127.0.0.1:18868 \
+  --keys-json /var/lib/hongguotv-api/keys.json
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
