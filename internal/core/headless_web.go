@@ -3,6 +3,7 @@ package core
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -126,11 +127,12 @@ type cdpConn struct {
 	ws      *websocket.Conn
 	seq     atomic.Int64
 	closed  atomic.Bool
+	onEvent func(method string, params json.RawMessage)
 	mu      sync.Mutex
 	pending map[int64]chan cdpReply
 }
 
-func dialCDP(ctx context.Context, wsURL string) (*cdpConn, error) {
+func dialCDP(ctx context.Context, wsURL string, onEvent func(string, json.RawMessage)) (*cdpConn, error) {
 	ws, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err != nil {
 		return nil, err
@@ -138,6 +140,7 @@ func dialCDP(ctx context.Context, wsURL string) (*cdpConn, error) {
 	ws.SetReadLimit(16 << 20)
 	c := &cdpConn{
 		ws:      ws,
+		onEvent: onEvent,
 		pending: map[int64]chan cdpReply{},
 	}
 	go c.readLoop()
@@ -161,13 +164,21 @@ func (c *cdpConn) readLoop() {
 		}
 		var env struct {
 			ID     int64           `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 			Result json.RawMessage `json:"result"`
 			Error  *struct {
 				Code    int    `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		if json.Unmarshal(data, &env) != nil || env.ID == 0 {
+		if json.Unmarshal(data, &env) != nil {
+			continue
+		}
+		if env.ID == 0 {
+			if env.Method != "" && c.onEvent != nil {
+				go c.onEvent(env.Method, env.Params)
+			}
 			continue
 		}
 		c.mu.Lock()
@@ -247,6 +258,10 @@ type headlessBrowser struct {
 	currentURL    string
 	cookieModTime time.Time
 	idleTimer     *time.Timer
+
+	webcastMu     sync.Mutex
+	webcastReqIDs map[string]bool
+	webcastPages  []string
 }
 
 func (b *headlessBrowser) setProxy(raw string) {
@@ -311,6 +326,10 @@ func (b *headlessBrowser) ensurePageLocked(ctx context.Context, targetURL string
 	if !needNav {
 		return nil
 	}
+	b.webcastMu.Lock()
+	b.webcastReqIDs = map[string]bool{}
+	b.webcastPages = nil
+	b.webcastMu.Unlock()
 	if err := b.cdp.call(ctx, "Page.navigate", map[string]any{"url": targetURL}, nil); err != nil {
 		return err
 	}
@@ -437,7 +456,7 @@ func (b *headlessBrowser) launchLocked(ctx context.Context) error {
 		return err
 	}
 
-	cdp, err := dialCDP(ctx, pageWS)
+	cdp, err := dialCDP(ctx, pageWS, b.handleCDPEvent)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
@@ -559,7 +578,119 @@ func (b *headlessBrowser) syncDiskCookiesLocked(ctx context.Context) (bool, erro
 	return true, nil
 }
 
+func (b *headlessBrowser) handleCDPEvent(method string, params json.RawMessage) {
+	switch method {
+	case "Network.responseReceived":
+		var ev struct {
+			RequestID string `json:"requestId"`
+			Response  struct {
+				URL    string `json:"url"`
+				Status int    `json:"status"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(params, &ev) == nil && ev.RequestID != "" &&
+			ev.Response.Status == http.StatusOK && strings.Contains(ev.Response.URL, "/webcast/feed/") {
+			b.webcastMu.Lock()
+			if b.webcastReqIDs == nil {
+				b.webcastReqIDs = map[string]bool{}
+			}
+			b.webcastReqIDs[ev.RequestID] = true
+			b.webcastMu.Unlock()
+		}
+	case "Network.loadingFinished":
+		var ev struct {
+			RequestID string `json:"requestId"`
+		}
+		if json.Unmarshal(params, &ev) != nil || ev.RequestID == "" {
+			return
+		}
+		b.webcastMu.Lock()
+		tracked := b.webcastReqIDs[ev.RequestID]
+		delete(b.webcastReqIDs, ev.RequestID)
+		b.webcastMu.Unlock()
+		if !tracked {
+			return
+		}
+		b.mu.Lock()
+		cdp := b.cdp
+		b.mu.Unlock()
+		if cdp == nil || cdp.closed.Load() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var body struct {
+			Body          string `json:"body"`
+			Base64Encoded bool   `json:"base64Encoded"`
+		}
+		if cdp.call(ctx, "Network.getResponseBody", map[string]any{"requestId": ev.RequestID}, &body) != nil {
+			return
+		}
+		text := body.Body
+		if body.Base64Encoded {
+			if raw, err := base64.StdEncoding.DecodeString(body.Body); err == nil {
+				text = string(raw)
+			}
+		}
+		text = strings.TrimSpace(text)
+		if text != "" && strings.HasPrefix(text, "{") {
+			b.webcastMu.Lock()
+			if len(b.webcastPages) < 8 {
+				b.webcastPages = append(b.webcastPages, text)
+			}
+			b.webcastMu.Unlock()
+		}
+	}
+}
+
+func (b *headlessBrowser) drainCapturedWebcastLocked(ctx context.Context) ([]byte, bool) {
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		b.webcastMu.Lock()
+		n := len(b.webcastPages)
+		b.webcastMu.Unlock()
+		if n > 0 {
+			break
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+	// Trigger one scroll to let TikTok's own LIVE page fetch another batch if none or 1 arrived.
+	_, _ = b.evalRawJSLocked(ctx, "window.scrollBy(0, 2400); return true;")
+	select {
+	case <-time.After(900 * time.Millisecond):
+	case <-ctx.Done():
+	}
+	b.webcastMu.Lock()
+	pages := slicesClone(b.webcastPages)
+	b.webcastPages = nil
+	b.webcastMu.Unlock()
+	if len(pages) == 0 {
+		return nil, false
+	}
+	raw, err := json.Marshal(map[string]any{"pages": pages})
+	return raw, err == nil
+}
+
+func slicesClone(in []string) []string {
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
 func (b *headlessBrowser) evalJSLocked(ctx context.Context, bodyJS string) ([]byte, error) {
+	if strings.HasPrefix(bodyJS, "// __cdp_webcast_feed__") {
+		if captured, ok := b.drainCapturedWebcastLocked(ctx); ok {
+			return captured, nil
+		}
+	}
+	return b.evalRawJSLocked(ctx, bodyJS)
+}
+
+func (b *headlessBrowser) evalRawJSLocked(ctx context.Context, bodyJS string) ([]byte, error) {
 	expr := "(async () => {\n" + bodyJS + "\n})()"
 	var rep struct {
 		Result struct {

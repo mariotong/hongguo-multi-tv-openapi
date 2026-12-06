@@ -338,7 +338,12 @@ func (c *Client) liveFeed(maxTime int64) ([][]byte, error) {
 	// While the WebView is away on the LIVE page, API calls made from it
 	// would be refused there, or cut off by the navigation: they wait.
 	c.pageMu.Lock()
-	defer c.pageMu.Unlock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			c.pageMu.Unlock()
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	path := func(ctx context.Context) string {
@@ -373,13 +378,16 @@ func (c *Client) liveFeed(maxTime int64) ([][]byte, error) {
 	}
 	// The way back has its own time: a trip that used all of ctx must
 	// still leave the WebView where API calls work.
-	defer func() {
+	restoreBack := func() {
 		bctx, bcancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer bcancel()
 		if err := w.Load(bctx, back, false); err == nil {
 			waitPath(bctx, false)
 		}
-	}()
+	}
+	if !c.preferDirectAnon {
+		defer restoreBack()
+	}
 	if err := w.Load(ctx, tiktokLivePage, false); err != nil {
 		return nil, err
 	}
@@ -387,7 +395,14 @@ func (c *Client) liveFeed(maxTime int64) ([][]byte, error) {
 		return nil, fmt.Errorf("直播页没有打开（停在 %s），稍后再试", p)
 	}
 	args, _ := json.Marshal([]int64{maxTime, livePages})
-	raw, err := w.Eval(ctx, fmt.Sprintf(liveFeedJS, args))
+	raw, err := w.Eval(ctx, "// __cdp_webcast_feed__\n"+fmt.Sprintf(liveFeedJS, args))
+	if c.preferDirectAnon {
+		unlocked = true
+		go func() {
+			defer c.pageMu.Unlock()
+			restoreBack()
+		}()
+	}
 	if err != nil {
 		return nil, err
 	}
