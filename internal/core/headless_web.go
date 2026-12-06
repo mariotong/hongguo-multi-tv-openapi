@@ -456,12 +456,16 @@ func (b *headlessBrowser) launchLocked(ctx context.Context) error {
 		return err
 	}
 
-	cdp, err := dialCDP(ctx, pageWS, b.handleCDPEvent)
+	var cdpRef atomic.Pointer[cdpConn]
+	cdp, err := dialCDP(ctx, pageWS, func(method string, params json.RawMessage) {
+		b.handleCDPEvent(cdpRef.Load(), method, params)
+	})
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return err
 	}
+	cdpRef.Store(cdp)
 
 	b.cmd = cmd
 	b.cdp = cdp
@@ -578,7 +582,7 @@ func (b *headlessBrowser) syncDiskCookiesLocked(ctx context.Context) (bool, erro
 	return true, nil
 }
 
-func (b *headlessBrowser) handleCDPEvent(method string, params json.RawMessage) {
+func (b *headlessBrowser) handleCDPEvent(cdp *cdpConn, method string, params json.RawMessage) {
 	switch method {
 	case "Network.responseReceived":
 		var ev struct {
@@ -608,13 +612,7 @@ func (b *headlessBrowser) handleCDPEvent(method string, params json.RawMessage) 
 		tracked := b.webcastReqIDs[ev.RequestID]
 		delete(b.webcastReqIDs, ev.RequestID)
 		b.webcastMu.Unlock()
-		if !tracked {
-			return
-		}
-		b.mu.Lock()
-		cdp := b.cdp
-		b.mu.Unlock()
-		if cdp == nil || cdp.closed.Load() {
+		if !tracked || cdp == nil || cdp.closed.Load() {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
