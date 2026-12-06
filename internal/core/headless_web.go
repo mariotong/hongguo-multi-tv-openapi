@@ -262,6 +262,12 @@ type headlessBrowser struct {
 	webcastMu     sync.Mutex
 	webcastReqIDs map[string]bool
 	webcastPages  []string
+
+	qrMu      sync.Mutex
+	qrReqKind map[string]string
+	qrURL     string
+	qrToken   string
+	qrStatus  string
 }
 
 func (b *headlessBrowser) setProxy(raw string) {
@@ -595,14 +601,30 @@ func (b *headlessBrowser) handleCDPEvent(cdp *cdpConn, method string, params jso
 				Status int    `json:"status"`
 			} `json:"response"`
 		}
-		if json.Unmarshal(params, &ev) == nil && ev.RequestID != "" &&
-			ev.Response.Status == http.StatusOK && strings.Contains(ev.Response.URL, "/webcast/feed/") {
-			b.webcastMu.Lock()
-			if b.webcastReqIDs == nil {
-				b.webcastReqIDs = map[string]bool{}
+		if json.Unmarshal(params, &ev) == nil && ev.RequestID != "" && ev.Response.Status == http.StatusOK {
+			switch {
+			case strings.Contains(ev.Response.URL, "/webcast/feed/"):
+				b.webcastMu.Lock()
+				if b.webcastReqIDs == nil {
+					b.webcastReqIDs = map[string]bool{}
+				}
+				b.webcastReqIDs[ev.RequestID] = true
+				b.webcastMu.Unlock()
+			case strings.Contains(ev.Response.URL, "sso.douyin.com/get_qrcode"):
+				b.qrMu.Lock()
+				if b.qrReqKind == nil {
+					b.qrReqKind = map[string]string{}
+				}
+				b.qrReqKind[ev.RequestID] = "get"
+				b.qrMu.Unlock()
+			case strings.Contains(ev.Response.URL, "sso.douyin.com/check_qrconnect"):
+				b.qrMu.Lock()
+				if b.qrReqKind == nil {
+					b.qrReqKind = map[string]string{}
+				}
+				b.qrReqKind[ev.RequestID] = "check"
+				b.qrMu.Unlock()
 			}
-			b.webcastReqIDs[ev.RequestID] = true
-			b.webcastMu.Unlock()
 		}
 	case "Network.loadingFinished":
 		var ev struct {
@@ -612,10 +634,16 @@ func (b *headlessBrowser) handleCDPEvent(cdp *cdpConn, method string, params jso
 			return
 		}
 		b.webcastMu.Lock()
-		tracked := b.webcastReqIDs[ev.RequestID]
+		trackedWebcast := b.webcastReqIDs[ev.RequestID]
 		delete(b.webcastReqIDs, ev.RequestID)
 		b.webcastMu.Unlock()
-		if !tracked || cdp == nil || cdp.closed.Load() {
+
+		b.qrMu.Lock()
+		qrKind := b.qrReqKind[ev.RequestID]
+		delete(b.qrReqKind, ev.RequestID)
+		b.qrMu.Unlock()
+
+		if (!trackedWebcast && qrKind == "") || cdp == nil || cdp.closed.Load() {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -634,12 +662,41 @@ func (b *headlessBrowser) handleCDPEvent(cdp *cdpConn, method string, params jso
 			}
 		}
 		text = strings.TrimSpace(text)
-		if text != "" && strings.HasPrefix(text, "{") {
+		if text == "" || !strings.HasPrefix(text, "{") {
+			return
+		}
+		if trackedWebcast {
 			b.webcastMu.Lock()
 			if len(b.webcastPages) < 8 {
 				b.webcastPages = append(b.webcastPages, text)
 			}
 			b.webcastMu.Unlock()
+		}
+		if qrKind == "get" {
+			var rep struct {
+				Data struct {
+					Token    string `json:"token"`
+					IndexURL string `json:"qrcode_index_url"`
+				} `json:"data"`
+			}
+			if json.Unmarshal([]byte(text), &rep) == nil && rep.Data.IndexURL != "" {
+				b.qrMu.Lock()
+				b.qrURL = rep.Data.IndexURL
+				b.qrToken = rep.Data.Token
+				b.qrStatus = "1"
+				b.qrMu.Unlock()
+			}
+		} else if qrKind == "check" {
+			var rep struct {
+				Data struct {
+					Status string `json:"status"`
+				} `json:"data"`
+			}
+			if json.Unmarshal([]byte(text), &rep) == nil && rep.Data.Status != "" {
+				b.qrMu.Lock()
+				b.qrStatus = rep.Data.Status
+				b.qrMu.Unlock()
+			}
 		}
 	}
 }
@@ -758,12 +815,136 @@ func (b *headlessBrowser) readCookiesLocked(ctx context.Context, pageURL string)
 }
 
 func (b *headlessBrowser) armIdleTimerLocked() {
+	b.armIdleTimerForLocked(headlessIdleTTL)
+}
+
+func (b *headlessBrowser) armIdleTimerForLocked(d time.Duration) {
 	if b.idleTimer != nil {
 		b.idleTimer.Stop()
 	}
-	b.idleTimer = time.AfterFunc(headlessIdleTTL, func() {
+	b.idleTimer = time.AfterFunc(d, func() {
 		b.close()
 	})
+}
+
+func (b *headlessBrowser) markDiskCookiesSynced() {
+	if b.profileDir == "" {
+		return
+	}
+	if st, err := os.Stat(filepath.Join(b.profileDir, "cookies.json")); err == nil {
+		b.mu.Lock()
+		b.cookieModTime = st.ModTime()
+		b.mu.Unlock()
+	}
+}
+
+// startDouyinQR opens www.douyin.com inside the persistent server-side Chromium
+// profile so Douyin's bd_ticket_guard binds the ECDSA device key directly to
+// this server, making likes/favorites/follows work natively without revocation.
+func (b *headlessBrowser) startDouyinQR(ctx context.Context) (token, qrURL string, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.cdp == nil || b.cdp.closed.Load() || b.cmd == nil {
+		b.stopLocked()
+		if err := b.launchLocked(ctx); err != nil {
+			return "", "", err
+		}
+	}
+	b.armIdleTimerForLocked(3 * time.Minute)
+
+	b.qrMu.Lock()
+	b.qrReqKind = map[string]string{}
+	b.qrURL = ""
+	b.qrToken = ""
+	b.qrStatus = ""
+	b.qrMu.Unlock()
+
+	_ = b.cdp.call(ctx, "Network.clearBrowserCookies", map[string]any{}, nil)
+	if err := b.cdp.call(ctx, "Page.navigate", map[string]any{"url": "https://www.douyin.com/"}, nil); err != nil {
+		b.stopLocked()
+		return "", "", err
+	}
+	b.currentURL = "https://www.douyin.com/"
+
+	deadline := time.Now().Add(18 * time.Second)
+	clickedLogin := false
+	for time.Now().Before(deadline) {
+		b.qrMu.Lock()
+		u, tok := b.qrURL, b.qrToken
+		b.qrMu.Unlock()
+		if u != "" {
+			if tok == "" {
+				tok = "dy-" + randHex(8)
+			}
+			return tok, u, nil
+		}
+		if !clickedLogin && time.Until(deadline) < 13*time.Second {
+			clickedLogin = true
+			_, _ = b.evalRawJSLocked(ctx, `
+const btns = [...document.querySelectorAll('button, a, div, span')];
+for (const el of btns) {
+  const txt = (el.textContent || '').trim();
+  if (txt === '登录' || txt === '立即登录') { el.click(); return true; }
+}
+return false;`)
+		}
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		}
+	}
+	return "", "", errors.New("未获取到抖音登录二维码，请稍后重试")
+}
+
+// pollDouyinQR checks the active server-side Douyin QR login session.
+func (b *headlessBrowser) pollDouyinQR(ctx context.Context) (status string, cookies []webCookie, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cdp == nil || b.cdp.closed.Load() || b.cmd == nil {
+		return QRExpired, nil, nil
+	}
+	b.armIdleTimerForLocked(3 * time.Minute)
+
+	cs, cerr := b.readCookiesLocked(ctx, "https://www.douyin.com/")
+	if cerr == nil {
+		hasSession := false
+		for _, ck := range cs {
+			if ck.Name == "sessionid" && ck.Value != "" {
+				hasSession = true
+				break
+			}
+		}
+		if hasSession {
+			// Let bd_ticket_guard finish writing device-bound ticket cookies.
+			select {
+			case <-time.After(1200 * time.Millisecond):
+			case <-ctx.Done():
+			}
+			if fresh, ferr := b.readCookiesLocked(ctx, "https://www.douyin.com/"); ferr == nil && len(fresh) > 0 {
+				cs = fresh
+			}
+			b.armIdleTimerForLocked(headlessIdleTTL)
+			return QRConfirmed, cs, nil
+		}
+	}
+
+	b.qrMu.Lock()
+	st := b.qrStatus
+	b.qrMu.Unlock()
+	switch st {
+	case "2":
+		return QRScanned, nil, nil
+	case "3":
+		return QRScanned, nil, nil // wait a beat for redirect_url to set sessionid cookie
+	case "4":
+		return QRFailed, nil, nil
+	case "5":
+		return QRExpired, nil, nil
+	default:
+		return QRWaiting, nil, nil
+	}
 }
 
 func (b *headlessBrowser) reset(wipeProfile bool) {

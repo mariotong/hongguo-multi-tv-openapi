@@ -477,11 +477,80 @@ func (m *dyMode) Auth(context.Context) AuthState {
 	m.mu.Lock()
 	acc := m.account
 	m.mu.Unlock()
-	return AuthState{SignedIn: signed, Account: acc, CanImport: true}
+	canQR := m.e.exposeMediaHTTP && m.e.headlessPool() != nil && m.e.headlessPool().available()
+	return AuthState{SignedIn: signed, Account: acc, CanQR: canQR, CanImport: true}
 }
 
-func (m *dyMode) QRStart(context.Context) (QRStart, error) {
-	return QRStart{}, ErrUnsupported("抖音请打开「手机遥控」扫码导入 Cookie，或在移动端「设置 → 账号」网页登录")
+func (m *dyMode) QRStart(ctx context.Context) (QRStart, error) {
+	hp := m.e.headlessPool()
+	if !m.e.exposeMediaHTTP || hp == nil || !hp.available() {
+		return QRStart{}, ErrUnsupported("抖音请打开「手机遥控」扫码导入 Cookie，或在移动端「设置 → 账号」网页登录")
+	}
+	tok, qrURL, err := hp.get(m.e.profileDir, "douyin", "").startDouyinQR(ctx)
+	if err != nil {
+		return QRStart{}, err
+	}
+	return QRStart{
+		SessionID:    tok,
+		QRURL:        qrURL,
+		ExpiresInSec: 180,
+		Hint:         "打开抖音 App 扫一扫登录（服务端持久化绑定，支持点赞/收藏/关注且全设备共享）",
+	}, nil
+}
+
+func (m *dyMode) QRPoll(ctx context.Context, _ string) (QRPoll, error) {
+	hp := m.e.headlessPool()
+	if !m.e.exposeMediaHTTP || hp == nil || !hp.available() {
+		return QRPoll{Status: QRExpired, Message: "服务端未启用扫码登录"}, nil
+	}
+	hb := hp.get(m.e.profileDir, "douyin", "")
+	st, wcs, err := hb.pollDouyinQR(ctx)
+	if err != nil {
+		return QRPoll{}, err
+	}
+	switch st {
+	case QRScanned:
+		return QRPoll{Status: QRScanned, Message: "已扫码，请在抖音 App 上点击确认登录"}, nil
+	case QRExpired:
+		return QRPoll{Status: QRExpired, Message: "二维码已过期，请刷新重试"}, nil
+	case QRFailed:
+		return QRPoll{Status: QRFailed, Message: "已取消登录"}, nil
+	case QRConfirmed:
+		cs := make([]dy.Cookie, 0, len(wcs))
+		exp := time.Now().Add(90 * 24 * time.Hour).Unix()
+		for _, ck := range wcs {
+			d := ck.Domain
+			if d == "" {
+				d = ".douyin.com"
+			}
+			p := ck.Path
+			if p == "" {
+				p = "/"
+			}
+			cs = append(cs, dy.Cookie{
+				Name: ck.Name, Value: ck.Value, Domain: d, Path: p,
+				Expires: exp, Secure: true,
+			})
+		}
+		if err := m.c.SaveCookies(cs); err != nil {
+			return QRPoll{}, err
+		}
+		hb.markDiskCookiesSynced()
+		m.pages.clear()
+		acc, sec := "", ""
+		if u, err := m.c.Self(); err == nil {
+			acc, sec = u.Name, u.ID
+		}
+		m.mu.Lock()
+		m.account = acc
+		m.secUID = sec
+		m.cookieFileInfo = nil
+		m.cookieSignedIn = true
+		m.mu.Unlock()
+		return QRPoll{Status: QRConfirmed, Account: acc, Message: "抖音登录成功"}, nil
+	default:
+		return QRPoll{Status: QRWaiting, Message: "请打开抖音 App 扫描二维码"}, nil
+	}
 }
 
 // ImportAuth takes cookies.json as the desktop keeps it (a JSON array of
@@ -514,8 +583,10 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 	m.mu.Lock()
 	m.account = acc
 	m.secUID = sec
+	m.cookieFileInfo = nil
+	m.cookieSignedIn = true
 	m.mu.Unlock()
-	return AuthState{SignedIn: true, Account: acc, CanImport: true}, nil
+	return AuthState{SignedIn: true, Account: acc, CanQR: m.e.exposeMediaHTTP && m.e.headlessPool() != nil && m.e.headlessPool().available(), CanImport: true}, nil
 }
 
 func (m *dyMode) Logout(context.Context) error {
