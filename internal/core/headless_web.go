@@ -910,7 +910,7 @@ func (b *headlessBrowser) startDouyinQR(ctx context.Context) (token, qrURL strin
 	for attempt := range 2 {
 		ectx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		raw, err = b.evalRawJSLocked(ectx, `
-const r = await fetch("https://sso.douyin.com/get_qrcode/?service=" + encodeURIComponent("https://www.douyin.com") + "&need_logo=false&aid=6383&is_vcd=1&account_sdk_source=web&language=zh", {
+const r = await fetch("/passport/web/get_qrcode/?service=" + encodeURIComponent("https://www.douyin.com") + "&need_logo=false&aid=6383&is_vcd=1&account_sdk_source=web&language=zh&next=" + encodeURIComponent("https://www.douyin.com"), {
   credentials: "include"
 });
 const text = await r.text();
@@ -986,7 +986,7 @@ func (b *headlessBrowser) pollDouyinQR(ctx context.Context) (status string, cook
 		tokJSON, _ := json.Marshal(tok)
 		raw, rerr := b.evalRawJSLocked(ectx, `
 const tok = `+string(tokJSON)+`;
-const r = await fetch("https://sso.douyin.com/check_qrconnect/?service=" + encodeURIComponent("https://www.douyin.com") + "&token=" + encodeURIComponent(tok) + "&aid=6383&is_vcd=1&account_sdk_source=web&language=zh", {
+const r = await fetch("/passport/web/check_qrconnect/?service=" + encodeURIComponent("https://www.douyin.com") + "&token=" + encodeURIComponent(tok) + "&aid=6383&is_vcd=1&account_sdk_source=web&language=zh&next=" + encodeURIComponent("https://www.douyin.com"), {
   credentials: "include"
 });
 const text = await r.text();
