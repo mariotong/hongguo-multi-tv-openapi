@@ -429,11 +429,11 @@ func (m *dyMode) hasDeviceGuard() bool {
 }
 
 func (m *dyMode) Interact(ctx context.Context, in Interaction) (PlayActions, error) {
+	if m.e.exposeMediaHTTP {
+		return PlayActions{}, ErrUnsupported("抖音点赞、收藏、关注已改为 TV 客户端本机执行，请升级到新版客户端以防登录态被踢出")
+	}
 	if !m.signedIn() {
 		return PlayActions{}, ErrNeedLogin("登录抖音后才能点赞、收藏、关注")
-	}
-	if !m.hasDeviceGuard() {
-		return PlayActions{}, ErrUnsupported("抖音服务端写入需要设备签名密钥（security-sdk localStorage），已阻止本次操作以防止抖音踢出当前登录态")
 	}
 	v, ok := m.videos.get(in.ID)
 	if !ok || (in.Action == "follow" && v.AuthorUID == "") {
