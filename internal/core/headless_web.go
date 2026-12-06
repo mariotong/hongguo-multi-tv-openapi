@@ -861,27 +861,39 @@ func (b *headlessBrowser) startDouyinQR(ctx context.Context) (token, qrURL strin
 	b.qrMu.Unlock()
 
 	_ = b.cdp.call(ctx, "Network.clearBrowserCookies", map[string]any{}, nil)
-	if err := b.cdp.call(ctx, "Page.navigate", map[string]any{"url": "https://www.douyin.com/"}, nil); err != nil {
+	const qrEndpoint = "https://sso.douyin.com/get_qrcode/?service=https%3A%2F%2Fwww.douyin.com&need_logo=false&aid=6383&is_vcd=1&account_sdk_source=web&language=zh"
+	if err := b.cdp.call(ctx, "Page.navigate", map[string]any{"url": qrEndpoint}, nil); err != nil {
 		b.stopLocked()
 		return "", "", err
 	}
-	b.currentURL = "https://www.douyin.com/"
+	b.currentURL = qrEndpoint
 
-	// Wait briefly for www.douyin.com to settle so gfkadpd / SSO cookies are ready.
-	readyDeadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(readyDeadline) {
-		b.qrMu.Lock()
-		u, tok := b.qrURL, b.qrToken
-		b.qrMu.Unlock()
-		if u != "" {
-			return tok, u, nil
-		}
+	// sso.douyin.com runs a quick gfkadpd JS reload on first visit, then serves
+	// JSON directly in document.body.innerText on origin https://sso.douyin.com.
+	var lastRaw string
+	deadline := time.Now().Add(14 * time.Second)
+	for time.Now().Before(deadline) {
 		ectx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		raw, rerr := b.evalRawJSLocked(ectx, "return document.readyState")
+		raw, rerr := b.evalRawJSLocked(ectx, "return (document.body && document.body.innerText || '').trim()")
 		cancel()
 		if rerr == nil {
-			var st string
-			if json.Unmarshal(raw, &st) == nil && st == "complete" {
+			var txt string
+			if json.Unmarshal(raw, &txt) == nil && strings.HasPrefix(txt, "{") {
+				lastRaw = txt
+				var rep struct {
+					Data struct {
+						Token    string `json:"token"`
+						IndexURL string `json:"qrcode_index_url"`
+					} `json:"data"`
+				}
+				if json.Unmarshal([]byte(txt), &rep) == nil && rep.Data.IndexURL != "" {
+					b.qrMu.Lock()
+					b.qrURL = rep.Data.IndexURL
+					b.qrToken = rep.Data.Token
+					b.qrStatus = "1"
+					b.qrMu.Unlock()
+					return rep.Data.Token, rep.Data.IndexURL, nil
+				}
 				break
 			}
 		}
@@ -891,62 +903,7 @@ func (b *headlessBrowser) startDouyinQR(ctx context.Context) (token, qrURL strin
 			return "", "", ctx.Err()
 		}
 	}
-	select {
-	case <-time.After(1200 * time.Millisecond):
-	case <-ctx.Done():
-		return "", "", ctx.Err()
-	}
-
-	// Check if Douyin's own modal already fetched get_qrcode; otherwise fetch it
-	// directly from sso.douyin.com inside this browser context (retry once if gfkadpd navigates).
-	b.qrMu.Lock()
-	u, tok := b.qrURL, b.qrToken
-	b.qrMu.Unlock()
-	if u != "" {
-		return tok, u, nil
-	}
-
-	var raw []byte
-	for attempt := range 2 {
-		ectx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		raw, err = b.evalRawJSLocked(ectx, `
-const r = await fetch("/passport/web/get_qrcode/?service=" + encodeURIComponent("https://www.douyin.com") + "&need_logo=false&aid=6383&is_vcd=1&account_sdk_source=web&language=zh&next=" + encodeURIComponent("https://www.douyin.com"), {
-  credentials: "include"
-});
-const text = await r.text();
-try { return JSON.parse(text); } catch { return { raw: text.slice(0, 200), http: r.status }; }`)
-		cancel()
-		if err == nil {
-			break
-		}
-		if attempt == 0 && strings.Contains(err.Error(), "navigated") {
-			select {
-			case <-time.After(1500 * time.Millisecond):
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			}
-			continue
-		}
-		b.stopLocked()
-		return "", "", fmt.Errorf("获取抖音二维码失败：%w", err)
-	}
-	var rep struct {
-		Data struct {
-			Token    string `json:"token"`
-			IndexURL string `json:"qrcode_index_url"`
-		} `json:"data"`
-		Raw  string `json:"raw"`
-		HTTP int    `json:"http"`
-	}
-	if json.Unmarshal(raw, &rep) == nil && rep.Data.IndexURL != "" {
-		b.qrMu.Lock()
-		b.qrURL = rep.Data.IndexURL
-		b.qrToken = rep.Data.Token
-		b.qrStatus = "1"
-		b.qrMu.Unlock()
-		return rep.Data.Token, rep.Data.IndexURL, nil
-	}
-	return "", "", fmt.Errorf("未获取到抖音登录二维码（%.180s）", string(raw))
+	return "", "", fmt.Errorf("未获取到抖音登录二维码（%.180s）", lastRaw)
 }
 
 // pollDouyinQR checks the active server-side Douyin QR login session.
@@ -986,7 +943,7 @@ func (b *headlessBrowser) pollDouyinQR(ctx context.Context) (status string, cook
 		tokJSON, _ := json.Marshal(tok)
 		raw, rerr := b.evalRawJSLocked(ectx, `
 const tok = `+string(tokJSON)+`;
-const r = await fetch("/passport/web/check_qrconnect/?service=" + encodeURIComponent("https://www.douyin.com") + "&token=" + encodeURIComponent(tok) + "&aid=6383&is_vcd=1&account_sdk_source=web&language=zh&next=" + encodeURIComponent("https://www.douyin.com"), {
+const r = await fetch("/check_qrconnect/?service=" + encodeURIComponent("https://www.douyin.com") + "&token=" + encodeURIComponent(tok) + "&aid=6383&is_vcd=1&account_sdk_source=web&language=zh", {
   credentials: "include"
 });
 const text = await r.text();
