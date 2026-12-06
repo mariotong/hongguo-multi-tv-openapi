@@ -24,6 +24,7 @@ func (c *Core) proxyMedia(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errNotFound("无效媒体路径"))
 		return
 	}
+	c.touchSessionByMediaPath(targetPath)
 	upstream, err := url.Parse("http://" + c.env.mediaLoopback)
 	if err != nil {
 		writeError(w, &Error{Status: http.StatusBadGateway, Code: "upstream", Message: "媒体代理地址异常", Action: ActionRetry})

@@ -779,3 +779,55 @@ func TestHongguoRankReadsTheSitesBoards(t *testing.T) {
 		t.Fatalf("page 2 = %+v", feed)
 	}
 }
+
+func TestActivePrefetchedSessionNotEvictedOnMediaReadOrProgress(t *testing.T) {
+	cdn := fakeCDN(t)
+	swap(t, &newHGOpenAPIService, func(string, string) (hgOpenAPIService, error) { return &fakeHGOpenAPI{cdn: cdn.URL}, nil })
+	c := startCore(t, Config{ExposeMediaOnAPI: true})
+
+	play := func(ep int) PlaySession {
+		b, _ := json.Marshal(PlayRequest{Source: ModeHongguo, ID: "700001", EpisodeIndex: ep})
+		req, _ := http.NewRequest("POST", c.Info().APIBaseURL+"/api/v1/play", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+c.Info().Token)
+		req.Header.Set(headerClientID, "tv-mru")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var s PlaySession
+		if err := json.NewDecoder(resp.Body).Decode(&s); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("play: %d %v", resp.StatusCode, err)
+		}
+		return s
+	}
+
+	readMedia := func(streamURL string) (int, string) {
+		req, _ := http.NewRequest("GET", streamURL, nil)
+		req.Header.Set("Authorization", "Bearer "+c.Info().Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	prefetched := play(0)
+	// Simulate half-window prefetches before user switches to prefetched session.
+	for i := range keepSessions - 2 {
+		play(i % 2)
+	}
+	// Reading /v1/media/s/... touches prefetched session to MRU.
+	if code, body := readMedia(prefetched.StreamURL); code != http.StatusOK || body != "FAKE-VIDEO:/ok/hg-9001.mp4" {
+		t.Fatalf("first read = %d %q", code, body)
+	}
+	// Additional prefetches beyond keepSessions must evict idle preloads, not prefetched.
+	for i := range 6 {
+		play(i % 2)
+	}
+	if code, body := readMedia(prefetched.StreamURL); code != http.StatusOK || body != "FAKE-VIDEO:/ok/hg-9001.mp4" {
+		t.Fatalf("read after extra prefetches = %d %q", code, body)
+	}
+}

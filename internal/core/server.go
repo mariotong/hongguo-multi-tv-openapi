@@ -520,6 +520,7 @@ func (c *Core) progress(r *http.Request) (any, error) {
 	if _, ok := parseMode(string(p.Source)); !ok || p.ID == "" {
 		return nil, errBadRequest("缺少 source 或 id")
 	}
+	c.touchSessionByID(p.SessionID)
 	it := hub.Item{
 		Source: hubSource(p.Source), ID: p.ID, Episode: p.EpisodeIndex + 1, Ref: p.Ref,
 		Title: p.Card.Title, Author: p.Card.Author, UID: p.Card.AuthorID, Cover: rawCover(p.Card.Cover),
@@ -930,6 +931,11 @@ func (c *Core) nativeProxy(r *http.Request) (any, error) {
 	}
 	if err := decodeBody(r, &body); err != nil {
 		return nil, err
+	}
+	// On a shared remote OpenAPI server, a client device's LAN/local proxy
+	// must never overwrite the server process's outbound proxy.
+	if c.cfg.StatelessClientAuth || c.env.exposeMediaHTTP {
+		return map[string]bool{"ok": true}, nil
 	}
 	if err := netproxy.SetRuntimeSystemProxy(body.ProxyURL); err != nil {
 		return nil, errBadRequest(err.Error())

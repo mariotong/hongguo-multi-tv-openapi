@@ -771,3 +771,30 @@ func TestStreamProxyRenamesHEV1PastTheHeadButNotForExternalPlayers(t *testing.T)
 		t.Fatal("external player did not get the file's own bytes")
 	}
 }
+
+func TestExposeProxySkipPreflight(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	payload := "FAST-START-MP4-PAYLOAD"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeContent(w, r, "ep1.mp4", time.Now(), strings.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	u, release, err := ExposeProxy(context.Background(), srv.URL+"/ep1.mp4", StreamOptions{SkipPreflight: true}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 upstream hits during ExposeProxy with SkipPreflight, got %d", hits.Load())
+	}
+	if got := getText(t, u); got != payload {
+		t.Fatalf("got %q, want %q", got, payload)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit after client read, got %d", hits.Load())
+	}
+}

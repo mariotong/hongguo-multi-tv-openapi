@@ -99,9 +99,9 @@ func dyErr(err error) error {
 	case err == nil || errors.As(err, &ce):
 		return err
 	case errors.Is(err, dy.ErrNeedLogin):
-		return ErrNeedLogin("抖音说没登录：请重新导入 Cookie，或用电脑端「客厅伴侣」同步登录")
+		return ErrNeedLogin("抖音未登录：请到「设置 → 账号」网页登录，或在手机扫码助手导入 Cookie")
 	case errors.Is(err, dy.ErrVerify):
-		return ErrNeedCompanion("抖音要求先完成验证：请在配对的电脑上打开 MyDouyin 刷一下抖音，过了验证再试")
+		return ErrNeedCompanion("抖音触发风控验证：请在「设置 → 账号」重新网页登录或导入最新 Cookie")
 	}
 	return err
 }
@@ -155,16 +155,19 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	default:
 		return FeedPage{}, errNotFound("抖音没有这个频道：" + q.Channel)
 	}
-	skipLive := q.Channel != "live" && m.e.settings.Get().SkipLive
-	allowRestart := q.Channel == "" || q.Channel == "recommend"
+	isRec := q.Channel == "" || q.Channel == "recommend"
+	skipLive := q.Channel != "live" && q.Filter.Get("includeLive") != "1" && (m.e.settings.Get().SkipLive || isRec)
+	allowRestart := isRec
 	var (
 		cards []MediaCard
 		seen  = map[string]bool{}
 		cur   = q.Cursor
 		next  string
 	)
-	for round := range 3 {
-		vs, n, err := m.pages.pageOpt(ctx, key, cur, start, allowRestart)
+	feedCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+	defer cancel()
+	for round := range 2 {
+		vs, n, err := m.pages.pageOpt(feedCtx, key, cur, start, allowRestart)
 		if err != nil {
 			if len(cards) > 0 {
 				next = cur
@@ -180,7 +183,7 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		}
 		next = n
 		cur = n
-		if next == "" || len(cards) >= 12 || (round > 0 && ctx.Err() != nil) {
+		if next == "" || len(cards) >= 6 || (round > 0 && feedCtx.Err() != nil) {
 			break
 		}
 	}
@@ -406,7 +409,7 @@ func (m *dyMode) Auth(context.Context) AuthState {
 }
 
 func (m *dyMode) QRStart(context.Context) (QRStart, error) {
-	return QRStart{}, ErrUnsupported("抖音扫码登录要在网页里完成，电视上做不到：请在电脑版 MyDouyin 登录后用「客厅伴侣」同步，或在手机遥控页导入 cookies.json")
+	return QRStart{}, ErrUnsupported("抖音请使用「设置 → 账号」内置网页登录，或在手机扫码助手导入 cookies.json")
 }
 
 // ImportAuth takes cookies.json as the desktop keeps it (a JSON array of
@@ -722,6 +725,9 @@ func playVOD(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, 
 		return ErrUnsupported("这个作品没有可播放的视频")
 	}
 	opts.Loudness = v.Loudness
+	if streamType(u) == "progressive" {
+		opts.SkipPreflight = true
+	}
 	lu, err := scope.Stream(ctx, u, opts, true)
 	if err != nil {
 		return err
@@ -732,8 +738,8 @@ func playVOD(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, 
 
 // playLive exposes the room's HLS: the stream quality names, else the
 // H.264 one the room advertises, else any; then its FLV, which the proxy
-// serves as HLS (a TikTok room may have only FLV); each tried until one
-// answers.
+// serves as HLS (a TikTok room may have only FLV); each tried with a bounded
+// per-candidate timeout so dead streams never hang 30+ s into a 502.
 func playLive(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video, quality string, opts media.StreamOptions) error {
 	l := v.Live
 	var cands []string
@@ -771,14 +777,20 @@ func playLive(ctx context.Context, scope *PlayScope, s *PlaySession, v dy.Video,
 		return ErrUnsupported("这个直播间没有可播放的流")
 	}
 	var err error
-	for _, u := range cands[:min(len(cands), 4)] {
+	for _, u := range cands[:min(len(cands), 3)] {
+		tryCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		var lu string
-		if lu, err = scope.Stream(ctx, u, opts, false); err == nil {
+		lu, err = scope.Stream(tryCtx, u, opts, false)
+		cancel()
+		if err == nil {
 			s.StreamURL, s.StreamType = lu, streamType(lu)
 			for _, st := range l.Streams {
 				s.Qualities = append(s.Qualities, Quality{ID: st.Name, Label: st.Name, Active: u == st.URL || u == st.BackupURL || u == st.FLV || u == st.BackupFLV})
 			}
 			return nil
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
 	return err

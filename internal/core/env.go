@@ -138,12 +138,13 @@ type subtitleEntry struct {
 // PlayScope is one play session's streams and subtitles: the server
 // releases them all when the session falls out of use.
 type PlayScope struct {
-	e        *env
-	id       string
-	client   string // X-Client-Id of the play, for per-client retention
-	mu       sync.Mutex
-	releases []func()
-	released bool
+	e           *env
+	id          string
+	client      string // X-Client-Id of the play, for per-client retention
+	mu          sync.Mutex
+	mediaTokens []string
+	releases    []func()
+	released    bool
 }
 
 func newScope(e *env) *PlayScope {
@@ -159,11 +160,43 @@ func (s *PlayScope) Stream(ctx context.Context, source string, opts media.Stream
 	if err != nil {
 		return "", err
 	}
+	if tok := extractMediaRouteToken(u); tok != "" {
+		s.mu.Lock()
+		s.mediaTokens = append(s.mediaTokens, tok)
+		s.mu.Unlock()
+	}
 	s.onRelease(release)
 	if s.e.exposeMediaHTTP {
 		return s.e.rewriteLoopbackMediaURL(u), nil
 	}
 	return u, nil
+}
+
+func (s *PlayScope) hasMediaToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.mediaTokens {
+		if t == tok {
+			return true
+		}
+	}
+	return false
+}
+
+func extractMediaRouteToken(raw string) string {
+	pu, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	rest, ok := strings.CutPrefix(pu.Path, "/s/")
+	if !ok {
+		return ""
+	}
+	tok, _, _ := strings.Cut(rest, "/")
+	return tok
 }
 
 func (e *env) rewriteLoopbackMediaURL(raw string) string {

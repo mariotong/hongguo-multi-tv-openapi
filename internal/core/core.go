@@ -90,9 +90,8 @@ type Core struct {
 
 // keepSessions is how many play sessions keep their streams: the one
 // playing, the one before (a quick back), and what the TV prepares ahead,
-// up to three (a feed's next video and a drama's next episode, each again
-// once the one before plays), so preparing never releases what is playing.
-const keepSessions = 6
+// with generous headroom so prefetching never evicts an active stream.
+const keepSessions = 16
 
 // maxPlaySessions bounds the sessions kept across all clients.
 const maxPlaySessions = keepSessions * maxClientAdapters
@@ -457,6 +456,46 @@ func (c *Core) addSession(s *PlayScope) {
 	c.mu.Unlock()
 	for _, s := range drop {
 		s.release()
+	}
+}
+
+// touchSessionByID marks an active session as most-recently-used so subsequent
+// prefetches cannot evict a stream that was prefetched earlier and is now playing.
+func (c *Core) touchSessionByID(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, ps := range c.sessions {
+		if ps.id == sessionID {
+			if i < len(c.sessions)-1 {
+				c.sessions = append(append(c.sessions[:i], c.sessions[i+1:]...), ps)
+			}
+			return
+		}
+	}
+}
+
+// touchSessionByMediaPath marks the session owning /s/<token>/... as most-recently-used.
+func (c *Core) touchSessionByMediaPath(targetPath string) {
+	rest, ok := strings.CutPrefix(targetPath, "s/")
+	if !ok {
+		return
+	}
+	tok, _, _ := strings.Cut(rest, "/")
+	if tok == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, ps := range c.sessions {
+		if ps.hasMediaToken(tok) {
+			if i < len(c.sessions)-1 {
+				c.sessions = append(append(c.sessions[:i], c.sessions[i+1:]...), ps)
+			}
+			return
+		}
 	}
 }
 

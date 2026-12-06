@@ -69,6 +69,11 @@ type hgCachedComments struct {
 	at   time.Time
 }
 
+type hgCachedDanmaku struct {
+	items []DanmakuItem
+	at    time.Time
+}
+
 type hongguoMode struct {
 	base
 	e *env
@@ -76,19 +81,21 @@ type hongguoMode struct {
 	svc  hgOpenAPIService
 	hist *hgLocalHistory
 
-	details      *adaptCache[hgopenapi.SeriesDetail]
-	engCache     *adaptCache[hgopenapi.Engagement]
-	playCache    *adaptCache[hgCachedPlayback]
-	favCache     *adaptCache[hgCachedFav]
-	commentCache *adaptCache[hgCachedComments]
-	imgHTTP      *http.Client
-	ranks        hgRankCache
-	mu           sync.Mutex
-	acctInfo     *hgopenapi.AccountStatus
-	acctAt       time.Time
+	details       *adaptCache[hgopenapi.SeriesDetail]
+	engCache      *adaptCache[hgopenapi.Engagement]
+	playCache     *adaptCache[hgCachedPlayback]
+	favCache      *adaptCache[hgCachedFav]
+	commentCache  *adaptCache[hgCachedComments]
+	danmakuCache  *adaptCache[hgCachedDanmaku]
+	imgHTTP       *http.Client
+	ranks         hgRankCache
+	mu            sync.Mutex
+	acctInfo      *hgopenapi.AccountStatus
+	acctAt        time.Time
 	// metaFlight holds the running warmMeta per series:episode.
-	metaFlight map[string]chan struct{}
-	recAhead   hgRecAhead
+	metaFlight    map[string]chan struct{}
+	danmakuFlight map[string]chan struct{}
+	recAhead      hgRecAhead
 }
 
 func newHongguoMode(e *env) (adapter, error) {
@@ -110,6 +117,7 @@ func newHongguoMode(e *env) (adapter, error) {
 		playCache:    newAdaptCache[hgCachedPlayback](64),
 		favCache:     newAdaptCache[hgCachedFav](128),
 		commentCache: newAdaptCache[hgCachedComments](64),
+		danmakuCache: newAdaptCache[hgCachedDanmaku](128),
 		imgHTTP:      &http.Client{Timeout: 20 * time.Second},
 	}, nil
 }
@@ -511,8 +519,23 @@ func (h *hongguoMode) Comments(ctx context.Context, id, cursor string) (CommentP
 	if cached, ok := h.commentCache.get(cacheKey); ok && time.Since(cached.at) < 2*time.Minute {
 		return cached.page, nil
 	}
-	// hgAccountGate waits out a busy account.
-	page, err := h.api().EpisodeComments(ctx, seriesID, videoID, cursor, 20)
+	// hgAccountGate waits out a busy account; cap each attempt and retry once
+	// on transient 5xx so opening comments never hangs 25+ s.
+	var (
+		page hgopenapi.EpisodeCommentsPage
+		err  error
+	)
+	for attempt := range 2 {
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		page, err = h.api().EpisodeComments(cctx, seriesID, videoID, cursor, 20)
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			break
+		}
+		if attempt == 0 {
+			time.Sleep(350 * time.Millisecond)
+		}
+	}
 	if err != nil {
 		return CommentPage{}, hgOpenAPIError(err)
 	}
@@ -652,7 +675,7 @@ func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayReques
 		}
 		h.playCache.put(playKey, hgCachedPlayback{pb: pb, at: time.Now()})
 	}
-	streamURL, err := scope.Stream(ctx, pb.MediaURL, media.StreamOptions{Client: h.api().MediaClient()}, true)
+	streamURL, err := scope.Stream(ctx, pb.MediaURL, media.StreamOptions{Client: h.api().MediaClient(), SkipPreflight: true}, true)
 	if err != nil {
 		return PlaySession{}, ErrUpstream(err)
 	}
@@ -740,17 +763,51 @@ func (h *hongguoMode) Danmaku(ctx context.Context, id string, ep, seg int) ([]Da
 	vid := det.Episodes[ep]
 	fromMs := int64(seg) * adaptDanmakuSeg.Milliseconds()
 	toMs := int64(seg+1) * adaptDanmakuSeg.Milliseconds()
+
+	cacheKey := fmt.Sprintf("%s:%d", vid, seg)
+	if cached, ok := h.danmakuCache.get(cacheKey); ok && time.Since(cached.at) < 10*time.Minute {
+		return cached.items, nil
+	}
+
+	h.mu.Lock()
+	if h.danmakuFlight == nil {
+		h.danmakuFlight = map[string]chan struct{}{}
+	}
+	if wait, inflight := h.danmakuFlight[cacheKey]; inflight {
+		h.mu.Unlock()
+		select {
+		case <-wait:
+			if cached, ok := h.danmakuCache.get(cacheKey); ok {
+				return cached.items, nil
+			}
+		case <-ctx.Done():
+			return []DanmakuItem{}, nil
+		}
+		h.mu.Lock()
+	}
+	done := make(chan struct{})
+	h.danmakuFlight[cacheKey] = done
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.danmakuFlight, cacheKey)
+		h.mu.Unlock()
+		close(done)
+	}()
+
+	dctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
 	out := []DanmakuItem{}
 	seen := map[string]bool{}
 	startMs := fromMs
 
-	for range 5 {
-		win, err := h.api().Danmaku(ctx, det.Series.ID, vid, adaptDanmakuSeg.Milliseconds(), startMs)
+	for range 2 {
+		win, err := h.api().Danmaku(dctx, det.Series.ID, vid, adaptDanmakuSeg.Milliseconds(), startMs)
 		if err != nil {
-			if len(out) > 0 {
-				break
-			}
-			return nil, hgOpenAPIError(err)
+			// Danmaku is an optional overlay: degrade gracefully to what we have
+			// instead of returning 502/503 when upstream comments are busy.
+			break
 		}
 		for _, c := range win.Comments {
 			text := strings.TrimSpace(c.Text)
@@ -784,6 +841,7 @@ func (h *hongguoMode) Danmaku(ctx context.Context, id string, ep, seg int) ([]Da
 		}
 		return 0
 	})
+	h.danmakuCache.put(cacheKey, hgCachedDanmaku{items: out, at: time.Now()})
 	return out, nil
 }
 
@@ -1133,6 +1191,7 @@ func (h *hongguoMode) Trim() {
 	h.playCache.clear()
 	h.favCache.clear()
 	h.commentCache.clear()
+	h.danmakuCache.clear()
 }
 
 func (h *hongguoMode) Close() {

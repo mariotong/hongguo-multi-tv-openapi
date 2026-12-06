@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"douyin/internal/dy"
 	"douyin/internal/media"
@@ -36,7 +37,9 @@ func newTTMode(e *env) (adapter, error) {
 	if err != nil {
 		return nil, ErrUpstream(fmt.Errorf("TikTok 初始化失败：%w", err))
 	}
-	c.SetWeb(e.Web("tiktok"))
+	if !e.exposeMediaHTTP {
+		c.SetWeb(e.Web("tiktok"))
+	}
 	if p := strings.TrimSpace(e.settings.Get().ProxyURL); p != "" {
 		if err := c.SetProxy(p); err != nil {
 			return nil, errBadRequest(err.Error())
@@ -119,16 +122,19 @@ func (m *ttMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	default:
 		return FeedPage{}, errNotFound("TikTok 没有这个频道：" + q.Channel)
 	}
-	skipLive := q.Channel != "live" && m.e.settings.Get().SkipLive
-	allowRestart := q.Channel == "" || q.Channel == "foryou"
+	isForYou := q.Channel == "" || q.Channel == "foryou"
+	skipLive := q.Channel != "live" && q.Filter.Get("includeLive") != "1" && (m.e.settings.Get().SkipLive || isForYou)
+	allowRestart := isForYou
 	var (
 		cards []MediaCard
 		seen  = map[string]bool{}
 		cur   = q.Cursor
 		next  string
 	)
-	for round := range 3 {
-		vs, n, err := m.pages.pageOpt(ctx, q.Channel, cur, start, allowRestart)
+	feedCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+	defer cancel()
+	for round := range 2 {
+		vs, n, err := m.pages.pageOpt(feedCtx, q.Channel, cur, start, allowRestart)
 		if err != nil {
 			if len(cards) > 0 {
 				next = cur
@@ -144,7 +150,7 @@ func (m *ttMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		}
 		next = n
 		cur = n
-		if next == "" || len(cards) >= 12 || (round > 0 && ctx.Err() != nil) {
+		if next == "" || len(cards) >= 6 || (round > 0 && feedCtx.Err() != nil) {
 			break
 		}
 	}

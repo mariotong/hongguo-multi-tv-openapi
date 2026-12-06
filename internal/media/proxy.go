@@ -70,6 +70,10 @@ type StreamOptions struct {
 	Loudness     LoudnessMeta
 	LoudnessNorm bool
 
+	// SkipPreflight registers a progressive VOD passthrough route immediately
+	// without making a synchronous upstream preflight read during /play.
+	SkipPreflight bool
+
 	// onSegmentAudio receives, now and then, the head of an HLS segment the
 	// proxy served (kind "ts" or "adts"), on a goroutine of its own, for the
 	// macOS player to measure loudness AVPlayer gives no access to.
@@ -598,7 +602,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 		if ext == ".m3u8" || ext == "" {
 			ext = ".mp4"
 		}
-	} else {
+	} else if !(opts.SkipPreflight && route.passthrough && vod && ext != ".m3u8" && ext != ".mpd") {
 		// Preflight check: verify the stream is reachable before starting the native
 		// player, and cache the initial HLS playlist so the player's first GET is free.
 		probeCtx, probeCancel := context.WithTimeout(ctx, 8*time.Second)

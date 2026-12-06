@@ -105,6 +105,12 @@ func (g *hgAccountGate) EpisodeComments(ctx context.Context, seriesID, videoID, 
 	})
 }
 
+func (g *hgAccountGate) Danmaku(ctx context.Context, seriesID, videoID string, durationMs, startMs int64) (hgopenapi.DanmakuWindow, error) {
+	return gated(g, hgBackground(ctx), func() (hgopenapi.DanmakuWindow, error) {
+		return g.hgOpenAPIService.Danmaku(ctx, seriesID, videoID, durationMs, startMs)
+	})
+}
+
 func (g *hgAccountGate) AccountStatus(ctx context.Context) (hgopenapi.AccountStatus, error) {
 	return gated(g, ctx, func() (hgopenapi.AccountStatus, error) {
 		return g.hgOpenAPIService.AccountStatus(ctx)

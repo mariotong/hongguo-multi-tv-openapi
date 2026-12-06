@@ -49,8 +49,11 @@ func (w *brokerWeb) run(ctx context.Context, op, js string) (WebResult, error) {
 	if w.desktopOnly() {
 		return WebResult{}, ErrNeedCompanion("电脑伴侣离线：抖音的操作要在电脑上的 MyDouyin 打开时进行")
 	}
-	if !w.e.bridge.Connected() {
-		return WebResult{}, ErrNeedCompanion("此操作需要网页签名：请在电脑上打开 MyDouyin 的「客厅伴侣服务」并配对，或使用带 WebView 的电视系统")
+	// Never offload full desktop www.douyin.com / www.tiktok.com pages onto a
+	// remote TV's WebView over the internet: older TV WebViews (Android 8/9)
+	// stall 20-45 s and exhaust RAM while hardware video decoding is active.
+	if w.e.exposeMediaHTTP || !w.e.bridge.Connected() {
+		return WebResult{}, ErrNeedCompanion("此操作需要在「设置 → 账号」完成网页登录，或在手机扫码助手导入 Cookie")
 	}
 	return bridgeEval(ctx, w.e.bridge, w.page(), js, false)
 }

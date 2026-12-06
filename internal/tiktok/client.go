@@ -133,6 +133,9 @@ type Client struct {
 	webUA             atomic.Value // string captured from WebView navigator.userAgent
 	region            atomic.Value // string, e.g. "US"
 	lang              atomic.Value // string, e.g. "en"
+	bootstrapMu       sync.Mutex
+	bootstrappedAt    time.Time
+	exploreSeq        atomic.Uint32
 }
 
 // New creates a TikTok client, loading saved cookies if present.
@@ -655,7 +658,48 @@ return res;`
 	return []byte(trimmed), nil
 }
 
+func (c *Client) ensureAnonCookies() {
+	if c.cookies().chainToken != "" || !strings.HasPrefix(c.baseURL, "https://www.tiktok.com") {
+		return
+	}
+	c.bootstrapMu.Lock()
+	defer c.bootstrapMu.Unlock()
+	if c.cookies().chainToken != "" || time.Since(c.bootstrappedAt) < 2*time.Minute {
+		return
+	}
+	c.bootstrappedAt = time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.baseURL, "/")+"/explore", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	rawCookies := resp.Cookies()
+	if len(rawCookies) == 0 {
+		return
+	}
+	cs := make([]dy.Cookie, 0, len(rawCookies))
+	for _, hc := range rawCookies {
+		if hc.Name != "" && hc.Value != "" {
+			cs = append(cs, dy.Cookie{Name: hc.Name, Value: hc.Value, Domain: ".tiktok.com", Path: "/"})
+		}
+	}
+	if len(cs) > 0 && c.cookies().sessionID == "" {
+		l := loginFromCookies(cs)
+		c.login.Store(&l)
+	}
+}
+
 func (c *Client) callDirect(method, fullURL, body string) ([]byte, error) {
+	c.ensureAnonCookies()
 	if idx := strings.IndexByte(fullURL, '?'); idx >= 0 && !strings.Contains(fullURL, "X-Bogus=") {
 		xb := ttsign.SignXBogus(fullURL[idx+1:], ua, 0)
 		fullURL += "&X-Bogus=" + url.QueryEscape(xb)
@@ -759,15 +803,24 @@ func pager[T any](fetch func() ([]T, bool, error)) dy.Pager[T] {
 	}
 }
 
+var exploreCategories = []int{120, 119, 100, 101, 104, 105, 111, 112}
+
 // Feed returns the next batch of For You recommended videos, falling back to
 // TikTok's explore feed and finally the page's hydrated SSR item list.
 func (c *Client) Feed() ([]dy.Video, error) {
+	if c.getWeb() == nil && !c.HasSession() && strings.HasPrefix(c.baseURL, "https://www.tiktok.com") {
+		cat := exploreCategories[int(c.exploreSeq.Add(1)-1)%len(exploreCategories)]
+		if vs, err := c.fetchItemList("/api/explore/item_list/", fmt.Sprintf("count=16&categoryType=%d", cat)); err == nil && len(vs) > 0 {
+			return vs, nil
+		}
+	}
 	vs, err := c.fetchItemList("/api/recommend/item_list/", "count=15&from_page=fyp")
 	if err == nil && len(vs) > 0 {
 		return vs, nil
 	}
 	// Fallback 1: Explore feed which is more permissive for anonymous sessions.
-	if fallback, ferr := c.fetchItemList("/api/explore/item_list/", "count=16&categoryType=120"); ferr == nil && len(fallback) > 0 {
+	cat := exploreCategories[int(c.exploreSeq.Add(1)-1)%len(exploreCategories)]
+	if fallback, ferr := c.fetchItemList("/api/explore/item_list/", fmt.Sprintf("count=16&categoryType=%d", cat)); ferr == nil && len(fallback) > 0 {
 		return fallback, nil
 	}
 	// Fallback 2: Extract hydrated items embedded in the loaded TikTok page.
