@@ -290,10 +290,16 @@ func (c *Core) modeInfoForRequest(r *http.Request, m Mode) ModeInfo {
 
 func (c *Core) listModes(r *http.Request) (any, error) {
 	enabled := c.enabledModes()
-	out := make([]ModeInfo, 0, len(enabled))
-	for _, m := range enabled {
-		out = append(out, c.modeInfoForRequest(r, m))
+	out := make([]ModeInfo, len(enabled))
+	var wg sync.WaitGroup
+	wg.Add(len(enabled))
+	for i, m := range enabled {
+		go func(idx int, mode Mode) {
+			defer wg.Done()
+			out[idx] = c.modeInfoForRequest(r, mode)
+		}(i, m)
 	}
+	wg.Wait()
 	return map[string]any{"modes": out}, nil
 }
 
@@ -761,30 +767,41 @@ func (c *Core) deleteHistory(r *http.Request) (any, error) {
 }
 
 func (c *Core) authStatus(r *http.Request) (any, error) {
-	out := map[Mode]AuthState{}
+	enabled := c.enabledModes()
+	states := make([]AuthState, len(enabled))
 	ra := parseRequestAuth(r)
-	for _, m := range c.enabledModes() {
-		if c.cfg.StatelessClientAuth && sessionFileForMode(m) != "" {
-			if len(ra.credentialFor(m)) == 0 {
-				out[m] = AuthState{
-					SignedIn:  false,
-					CanQR:     m == ModeBili || m == ModeRenren,
-					CanImport: true,
+	var wg sync.WaitGroup
+	wg.Add(len(enabled))
+	for i, m := range enabled {
+		go func(idx int, mode Mode) {
+			defer wg.Done()
+			if c.cfg.StatelessClientAuth && sessionFileForMode(mode) != "" {
+				if len(ra.credentialFor(mode)) == 0 {
+					states[idx] = AuthState{
+						SignedIn:  false,
+						CanQR:     mode == ModeBili || mode == ModeRenren,
+						CanImport: true,
+					}
+					return
 				}
-				continue
+				if a, err := c.pool.adapterFor(c, mode, ra); err == nil {
+					states[idx] = a.Auth(r.Context())
+				} else {
+					states[idx] = AuthState{CanQR: mode == ModeBili || mode == ModeRenren, CanImport: true}
+				}
+				return
 			}
-			if a, err := c.pool.adapterFor(c, m, ra); err == nil {
-				out[m] = a.Auth(r.Context())
+			if a := c.signInMode(mode); a != nil {
+				states[idx] = a.Auth(r.Context())
 			} else {
-				out[m] = AuthState{CanQR: m == ModeBili || m == ModeRenren, CanImport: true}
+				states[idx] = AuthState{}
 			}
-			continue
-		}
-		if a := c.signInMode(m); a != nil {
-			out[m] = a.Auth(r.Context())
-		} else {
-			out[m] = AuthState{}
-		}
+		}(i, m)
+	}
+	wg.Wait()
+	out := make(map[Mode]AuthState, len(enabled))
+	for i, m := range enabled {
+		out[m] = states[i]
 	}
 	return map[string]any{"modes": out}, nil
 }
