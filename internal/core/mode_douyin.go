@@ -40,6 +40,7 @@ type dyMode struct {
 
 	mu             sync.Mutex
 	account        string
+	secUID         string
 	cookieFileInfo os.FileInfo
 	cookieSignedIn bool
 }
@@ -86,6 +87,9 @@ func (m *dyMode) signedIn() bool {
 	if after, err := os.Stat(path); err == nil && sameFile(info, after) {
 		m.cookieFileInfo, m.cookieSignedIn = after, signedIn
 	}
+	if m.c != nil {
+		_ = m.c.ReloadCookies()
+	}
 	return signedIn
 }
 
@@ -106,11 +110,37 @@ func dyErr(err error) error {
 	return err
 }
 
+func (m *dyMode) selfSecUID() (string, error) {
+	if m.c == nil {
+		return "", errors.New("douyin client not initialized")
+	}
+	m.mu.Lock()
+	if m.secUID != "" {
+		uid := m.secUID
+		m.mu.Unlock()
+		return uid, nil
+	}
+	m.mu.Unlock()
+	u, err := m.c.Self()
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	m.secUID = u.ID
+	if u.Name != "" {
+		m.account = u.Name
+	}
+	m.mu.Unlock()
+	return u.ID, nil
+}
+
 var dyChannels = []ChannelTab{
 	{ID: "recommend", Title: "推荐", Kind: "short_feed"},
 	{ID: "jingxuan", Title: "精选", Kind: "grid"},
-	{ID: "follow", Title: "关注", Kind: "grid"},
 	{ID: "live", Title: "直播", Kind: "live"},
+	{ID: "follow", Title: "关注", Kind: "grid"},
+	{ID: "likes", Title: "喜欢", Kind: "grid"},
+	{ID: "favorites", Title: "收藏", Kind: "grid"},
 	{ID: "history", Title: "历史", Kind: "grid"},
 }
 
@@ -150,6 +180,22 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		if q.Channel == "history" {
 			start = m.c.History
 		}
+	case "likes", "liked":
+		if !m.signedIn() {
+			return FeedPage{}, ErrNeedLogin("登录抖音后查看喜欢列表")
+		}
+		secUID, err := m.selfSecUID()
+		if err != nil {
+			return FeedPage{}, dyErr(err)
+		}
+		start = func() dy.Pager[dy.Video] { return m.c.Liked(secUID) }
+		key = "likes:" + secUID
+	case "favorites", "collect":
+		if !m.signedIn() {
+			return FeedPage{}, ErrNeedLogin("登录抖音后查看收藏列表")
+		}
+		start = m.c.Collected
+		key = "favorites"
 	case "live":
 		start = m.c.LiveRooms
 	default:
@@ -166,6 +212,17 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	)
 	feedCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
 	defer cancel()
+	if q.Channel == "live" && q.Cursor == "" && m.signedIn() {
+		if fl, err := m.c.FollowLive(); err == nil {
+			for _, card := range shortCards(m.e, ModeDouyin, m.videos, fl, false) {
+				if !seen[card.ID] {
+					seen[card.ID] = true
+					card.Badge = "关注直播"
+					cards = append(cards, card)
+				}
+			}
+		}
+	}
 	for round := range 2 {
 		vs, n, err := m.pages.pageOpt(feedCtx, key, cur, start, allowRestart)
 		if err != nil {
@@ -218,7 +275,9 @@ func (m *dyMode) Hot(context.Context) ([]string, error) {
 // video is id's video: the one a list brought, else read again.
 func (m *dyMode) video(ctx context.Context, id string) (dy.Video, error) {
 	if v, ok := m.videos.get(id); ok {
-		return v, nil
+		if v.Live == nil || v.Live.HLS != "" || len(v.Live.Streams) > 0 {
+			return v, nil
+		}
 	}
 	if rid, ok := strings.CutPrefix(id, "live:"); ok {
 		v, err := m.c.LiveRoom(ctx, rid)
@@ -353,11 +412,16 @@ func (m *dyMode) LiveDanmaku(ctx context.Context, roomID string, connected func(
 	return nil
 }
 
-func (m *dyMode) Interact(_ context.Context, in Interaction) (PlayActions, error) {
+func (m *dyMode) Interact(ctx context.Context, in Interaction) (PlayActions, error) {
 	if !m.signedIn() {
 		return PlayActions{}, ErrNeedLogin("登录抖音后才能点赞、收藏、关注")
 	}
-	v, _ := m.videos.get(in.ID)
+	v, ok := m.videos.get(in.ID)
+	if !ok || (in.Action == "follow" && v.AuthorUID == "") {
+		if fetched, ferr := m.video(ctx, in.ID); ferr == nil {
+			v = fetched
+		}
+	}
 	var err error
 	switch in.Action {
 	case "like":
@@ -386,12 +450,15 @@ func (m *dyMode) Interact(_ context.Context, in Interaction) (PlayActions, error
 	if v.ID != "" {
 		m.videos.put(cardID(v), v)
 	}
+	m.pages.clear()
 	return shortActions(v, true), nil
 }
 
 // Report tells Douyin the video was watched, which its 观看历史 keeps.
+// On an OpenAPI server (exposeMediaHTTP), skip page-backed history writes so
+// watching videos never spawns headless Chrome; hub.Log still tracks progress.
 func (m *dyMode) Report(_ context.Context, r ProgressReport) error {
-	if !m.signedIn() || strings.HasPrefix(r.ID, "live:") {
+	if m.e.exposeMediaHTTP || !m.signedIn() || strings.HasPrefix(r.ID, "live:") {
 		return nil
 	}
 	v, ok := m.videos.get(r.ID)
@@ -402,14 +469,15 @@ func (m *dyMode) Report(_ context.Context, r ProgressReport) error {
 }
 
 func (m *dyMode) Auth(context.Context) AuthState {
+	signed := m.signedIn()
 	m.mu.Lock()
 	acc := m.account
 	m.mu.Unlock()
-	return AuthState{SignedIn: m.signedIn(), Account: acc, CanImport: true}
+	return AuthState{SignedIn: signed, Account: acc, CanImport: true}
 }
 
 func (m *dyMode) QRStart(context.Context) (QRStart, error) {
-	return QRStart{}, ErrUnsupported("抖音请使用「设置 → 账号」内置网页登录，或在手机扫码助手导入 cookies.json")
+	return QRStart{}, ErrUnsupported("抖音请打开「手机遥控」扫码导入 Cookie，或在移动端「设置 → 账号」网页登录")
 }
 
 // ImportAuth takes cookies.json as the desktop keeps it (a JSON array of
@@ -431,12 +499,17 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 	if err := m.c.SaveCookies(cs); err != nil {
 		return AuthState{}, err
 	}
-	acc := ""
+	if hp := m.e.headlessPool(); hp != nil {
+		hp.reset(m.e.profileDir, "douyin", false)
+	}
+	m.pages.clear()
+	acc, sec := "", ""
 	if u, err := m.c.Self(); err == nil {
-		acc = u.Name
+		acc, sec = u.Name, u.ID
 	}
 	m.mu.Lock()
 	m.account = acc
+	m.secUID = sec
 	m.mu.Unlock()
 	return AuthState{SignedIn: true, Account: acc, CanImport: true}, nil
 }
@@ -444,7 +517,14 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 func (m *dyMode) Logout(context.Context) error {
 	m.mu.Lock()
 	m.account = ""
+	m.secUID = ""
+	m.cookieFileInfo = nil
+	m.cookieSignedIn = false
 	m.mu.Unlock()
+	m.pages.clear()
+	if hp := m.e.headlessPool(); hp != nil {
+		hp.reset(m.e.profileDir, "douyin", true)
+	}
 	return m.c.Logout()
 }
 

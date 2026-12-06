@@ -48,6 +48,19 @@ type envShared struct {
 	// offload is the paired desktop companion; nil until paired.
 	offload   offloader
 	subtitles map[string]subtitleEntry
+	headless  *headlessPool
+}
+
+func (e *env) headlessPool() *headlessPool {
+	if e.shared == nil {
+		return nil
+	}
+	e.shared.mu.Lock()
+	defer e.shared.mu.Unlock()
+	if e.shared.headless == nil {
+		e.shared.headless = newHeadlessPool()
+	}
+	return e.shared.headless
 }
 
 // offloader is the paired desktop's heavy work: its Douyin and TikTok pages

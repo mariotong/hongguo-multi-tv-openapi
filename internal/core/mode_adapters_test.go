@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -829,5 +830,30 @@ func TestActivePrefetchedSessionNotEvictedOnMediaReadOrProgress(t *testing.T) {
 	}
 	if code, body := readMedia(prefetched.StreamURL); code != http.StatusOK || body != "FAKE-VIDEO:/ok/hg-9001.mp4" {
 		t.Fatalf("read after extra prefetches = %d %q", code, body)
+	}
+}
+
+func TestDouyinChannelsAndAuthGating(t *testing.T) {
+	c := startCore(t, Config{ExposeMediaOnAPI: true})
+	var chs struct {
+		Channels []ChannelTab `json:"channels"`
+	}
+	if code := call(t, c, "GET", "/api/v1/modes/douyin/channels", nil, &chs); code != http.StatusOK {
+		t.Fatalf("douyin channels status = %d", code)
+	}
+	ids := make([]string, 0, len(chs.Channels))
+	for _, ch := range chs.Channels {
+		ids = append(ids, ch.ID)
+	}
+	for _, want := range []string{"recommend", "jingxuan", "live", "follow", "likes", "favorites", "history"} {
+		if !slices.Contains(ids, want) {
+			t.Fatalf("douyin channels %v missing %q", ids, want)
+		}
+	}
+	for _, authCh := range []string{"follow", "likes", "favorites"} {
+		var errEnv struct{ Error Error }
+		if code := call(t, c, "GET", "/api/v1/modes/douyin/feed?channel="+authCh, nil, &errEnv); code != http.StatusUnauthorized {
+			t.Fatalf("channel %s without login = %d (%+v), want 401", authCh, code, errEnv)
+		}
 	}
 }

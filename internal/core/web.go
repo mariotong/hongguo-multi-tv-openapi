@@ -49,10 +49,16 @@ func (w *brokerWeb) run(ctx context.Context, op, js string) (WebResult, error) {
 	if w.desktopOnly() {
 		return WebResult{}, ErrNeedCompanion("电脑伴侣离线：抖音的操作要在电脑上的 MyDouyin 打开时进行")
 	}
-	// Never offload full desktop www.douyin.com / www.tiktok.com pages onto a
-	// remote TV's WebView over the internet: older TV WebViews (Android 8/9)
-	// stall 20-45 s and exhaust RAM while hardware video decoding is active.
-	if w.e.exposeMediaHTTP || !w.e.bridge.Connected() {
+	// On an OpenAPI server (exposeMediaHTTP), never offload desktop pages onto a
+	// remote TV's WebView; instead run on-demand server-side headless Chromium
+	// when installed (idle auto-reclaimed after 90 s).
+	if w.e.exposeMediaHTTP {
+		if hp := w.e.headlessPool(); hp != nil && hp.available() {
+			return hp.get(w.e.profileDir, w.platform).run(ctx, op, w.page(), js)
+		}
+		return WebResult{}, ErrNeedCompanion("服务端未启用无头浏览器，请在「设置 → 账号」完成网页登录或导入 Cookie")
+	}
+	if !w.e.bridge.Connected() {
 		return WebResult{}, ErrNeedCompanion("此操作需要在「设置 → 账号」完成网页登录，或在手机扫码助手导入 Cookie")
 	}
 	return bridgeEval(ctx, w.e.bridge, w.page(), js, false)

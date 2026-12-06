@@ -143,12 +143,19 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	if token == "" {
 		token = randHex(32)
 	}
+	exposeMediaHTTP := cfg.ExposeMediaOnAPI || strings.TrimSpace(cfg.ExternalBaseURL) != ""
+	profileDir := filepath.Join(profile, "Douyin")
+	if exposeMediaHTTP {
+		if _, err := os.Stat(filepath.Join(profileDir, "cookies.json")); err != nil {
+			profileDir = filepath.Join(dataDir, "Douyin")
+		}
+	}
 	c.env = &env{
 		dataDir:         dataDir,
 		cacheDir:        cacheDir,
-		profileDir:      filepath.Join(profile, "Douyin"),
+		profileDir:      profileDir,
 		externalBase:    strings.TrimRight(strings.TrimSpace(cfg.ExternalBaseURL), "/"),
-		exposeMediaHTTP: cfg.ExposeMediaOnAPI || strings.TrimSpace(cfg.ExternalBaseURL) != "",
+		exposeMediaHTTP: exposeMediaHTTP,
 		token:           token,
 		settings:        openSettings(filepath.Join(dataDir, "tv-settings.json"), cfg.HongguoAPIBase, cfg.HongguoAPIKey),
 		hub:             log,
@@ -326,6 +333,9 @@ func (c *Core) Stop() {
 	c.profileMu.Unlock()
 	if c.pool != nil {
 		c.pool.closeAll()
+	}
+	if hp := c.env.headlessPool(); hp != nil {
+		hp.closeAll()
 	}
 	if c.env.hub != nil {
 		_ = c.env.hub.Flush()

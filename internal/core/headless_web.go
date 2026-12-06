@@ -1,0 +1,637 @@
+package core
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"douyin/internal/dy"
+)
+
+const (
+	headlessIdleTTL = 90 * time.Second
+	headlessUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+// findHeadlessChrome locates a headless Chromium / chrome-headless-shell binary.
+func findHeadlessChrome() string {
+	if p := strings.TrimSpace(os.Getenv("MULTI_TV_CHROME_BIN")); p != "" {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		for _, rel := range []string{
+			filepath.Join(exeDir, "chrome-headless-shell", "chrome-headless-shell"),
+			filepath.Join(exeDir, "chrome-headless-shell"),
+		} {
+			if st, err := os.Stat(rel); err == nil && !st.IsDir() {
+				return rel
+			}
+		}
+	}
+	for _, name := range []string{
+		"chrome-headless-shell",
+		"chromium",
+		"chromium-browser",
+		"google-chrome",
+		"google-chrome-stable",
+	} {
+		if p, err := exec.LookPath(name); err == nil && p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+type headlessPool struct {
+	mu       sync.Mutex
+	browsers map[string]*headlessBrowser
+}
+
+func newHeadlessPool() *headlessPool {
+	return &headlessPool{browsers: map[string]*headlessBrowser{}}
+}
+
+func (p *headlessPool) available() bool {
+	return findHeadlessChrome() != ""
+}
+
+func (p *headlessPool) get(profileDir, platform string) *headlessBrowser {
+	key := profileDir + "|" + platform
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if b, ok := p.browsers[key]; ok {
+		return b
+	}
+	b := &headlessBrowser{
+		profileDir: profileDir,
+		platform:   platform,
+	}
+	p.browsers[key] = b
+	return b
+}
+
+func (p *headlessPool) reset(profileDir, platform string, wipeProfile bool) {
+	key := profileDir + "|" + platform
+	p.mu.Lock()
+	b := p.browsers[key]
+	p.mu.Unlock()
+	if b != nil {
+		b.reset(wipeProfile)
+	} else if wipeProfile && profileDir != "" {
+		_ = os.RemoveAll(filepath.Join(profileDir, "headless-"+platform))
+	}
+}
+
+func (p *headlessPool) closeAll() {
+	p.mu.Lock()
+	list := make([]*headlessBrowser, 0, len(p.browsers))
+	for _, b := range p.browsers {
+		list = append(list, b)
+	}
+	clear(p.browsers)
+	p.mu.Unlock()
+	for _, b := range list {
+		b.close()
+	}
+}
+
+type cdpReply struct {
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type cdpConn struct {
+	ws      *websocket.Conn
+	seq     atomic.Int64
+	closed  atomic.Bool
+	mu      sync.Mutex
+	pending map[int64]chan cdpReply
+}
+
+func dialCDP(ctx context.Context, wsURL string) (*cdpConn, error) {
+	ws, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	ws.SetReadLimit(16 << 20)
+	c := &cdpConn{
+		ws:      ws,
+		pending: map[int64]chan cdpReply{},
+	}
+	go c.readLoop()
+	return c, nil
+}
+
+func (c *cdpConn) readLoop() {
+	defer func() {
+		c.closed.Store(true)
+		c.mu.Lock()
+		for id, ch := range c.pending {
+			close(ch)
+			delete(c.pending, id)
+		}
+		c.mu.Unlock()
+	}()
+	for {
+		_, data, err := c.ws.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var env struct {
+			ID     int64           `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(data, &env) != nil || env.ID == 0 {
+			continue
+		}
+		c.mu.Lock()
+		ch := c.pending[env.ID]
+		delete(c.pending, env.ID)
+		c.mu.Unlock()
+		if ch != nil {
+			ch <- cdpReply{Result: env.Result, Error: env.Error}
+		}
+	}
+}
+
+func (c *cdpConn) call(ctx context.Context, method string, params any, out any) error {
+	if c.closed.Load() {
+		return errors.New("cdp connection closed")
+	}
+	id := c.seq.Add(1)
+	ch := make(chan cdpReply, 1)
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return errors.New("cdp connection closed")
+	}
+	c.pending[id] = ch
+	c.mu.Unlock()
+
+	payload, err := json.Marshal(map[string]any{
+		"id":     id,
+		"method": method,
+		"params": params,
+	})
+	if err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return err
+	}
+	if err := c.ws.Write(ctx, websocket.MessageText, payload); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return err
+	}
+	select {
+	case rep, ok := <-ch:
+		if !ok {
+			return errors.New("cdp connection closed while waiting for " + method)
+		}
+		if rep.Error != nil {
+			return fmt.Errorf("cdp %s: %s", method, rep.Error.Message)
+		}
+		if out != nil && len(rep.Result) > 0 {
+			return json.Unmarshal(rep.Result, out)
+		}
+		return nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (c *cdpConn) close() {
+	c.closed.Store(true)
+	_ = c.ws.CloseNow()
+}
+
+type headlessBrowser struct {
+	profileDir string
+	platform   string
+
+	mu            sync.Mutex
+	cmd           *exec.Cmd
+	cdp           *cdpConn
+	currentURL    string
+	cookieModTime time.Time
+	idleTimer     *time.Timer
+}
+
+func (b *headlessBrowser) run(ctx context.Context, op, pageURL, js string) (WebResult, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	defer b.armIdleTimerLocked()
+
+	if err := b.ensurePageLocked(ctx, pageURL, op == "load"); err != nil {
+		b.stopLocked()
+		return WebResult{}, err
+	}
+
+	switch op {
+	case "load":
+		cookies, _ := b.readCookiesLocked(ctx, pageURL)
+		return WebResult{Value: []byte("true"), Cookies: cookies}, nil
+	case "cookies":
+		cookies, err := b.readCookiesLocked(ctx, pageURL)
+		if err != nil {
+			return WebResult{}, err
+		}
+		return WebResult{Value: []byte("null"), Cookies: cookies}, nil
+	default:
+		val, err := b.evalJSLocked(ctx, js)
+		if err != nil {
+			return WebResult{}, err
+		}
+		cookies, _ := b.readCookiesLocked(ctx, pageURL)
+		return WebResult{Value: val, Cookies: cookies}, nil
+	}
+}
+
+func (b *headlessBrowser) ensurePageLocked(ctx context.Context, targetURL string, forceReload bool) error {
+	if b.cdp == nil || b.cdp.closed.Load() || b.cmd == nil {
+		b.stopLocked()
+		if err := b.launchLocked(ctx); err != nil {
+			return err
+		}
+	}
+
+	cookieChanged, err := b.syncDiskCookiesLocked(ctx)
+	if err != nil {
+		return err
+	}
+
+	needNav := forceReload || cookieChanged || !sameOriginURL(b.currentURL, targetURL)
+	if !needNav {
+		return nil
+	}
+	if err := b.cdp.call(ctx, "Page.navigate", map[string]any{"url": targetURL}, nil); err != nil {
+		return err
+	}
+	b.currentURL = targetURL
+
+	deadline := time.Now().Add(14 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := b.evalJSLocked(ctx, "return document.readyState")
+		if err == nil {
+			var state string
+			if json.Unmarshal(raw, &state) == nil && (state == "complete" || state == "interactive") {
+				break
+			}
+		}
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	// Give Douyin's security SDK (bd-ticket-guard / webmssdk) a brief settle window after navigation.
+	select {
+	case <-time.After(1200 * time.Millisecond):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (b *headlessBrowser) launchLocked(ctx context.Context) error {
+	bin := findHeadlessChrome()
+	if bin == "" {
+		return ErrNeedCompanion("服务端未安装无头浏览器（chrome-headless-shell / chromium），无法代签抖音写操作")
+	}
+	userDataDir := filepath.Join(b.profileDir, "headless-"+b.platform)
+	if err := os.MkdirAll(userDataDir, 0o700); err != nil {
+		return err
+	}
+	// Clean up stale SingletonLock left behind if a previous process crashed.
+	_ = os.Remove(filepath.Join(userDataDir, "SingletonLock"))
+	_ = os.Remove(filepath.Join(userDataDir, "SingletonCookie"))
+	_ = os.Remove(filepath.Join(userDataDir, "SingletonSocket"))
+
+	args := []string{
+		"--headless",
+		"--no-sandbox",
+		"--disable-gpu",
+		"--disable-dev-shm-usage",
+		"--disable-extensions",
+		"--disable-background-networking",
+		"--disable-default-apps",
+		"--disable-sync",
+		"--disable-translate",
+		"--mute-audio",
+		"--no-first-run",
+		"--no-zygote",
+		"--renderer-process-limit=1",
+		"--js-flags=--max-old-space-size=128",
+		"--blink-settings=imagesEnabled=false",
+		"--window-size=1280,800",
+		"--lang=zh-CN",
+		"--user-agent=" + headlessUA,
+		"--user-data-dir=" + userDataDir,
+		"--remote-debugging-port=0",
+		"about:blank",
+	}
+
+	cmd := exec.Command(bin, args...)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动无头浏览器失败：%w", err)
+	}
+
+	wsCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stderr)
+		for sc.Scan() {
+			line := sc.Text()
+			if idx := strings.Index(line, "ws://127.0.0.1:"); idx >= 0 {
+				select {
+				case wsCh <- strings.TrimSpace(line[idx:]):
+				default:
+				}
+			}
+		}
+		_, _ = io.Copy(io.Discard, stderr)
+	}()
+
+	var browserWS string
+	select {
+	case browserWS = <-wsCh:
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return errors.New("等待无头浏览器 DevTools 端口超时")
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return ctx.Err()
+	}
+
+	u, err := url.Parse(browserWS)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return err
+	}
+	httpBase := "http://" + u.Host
+
+	pageWS, err := waitPageDebuggerURL(ctx, httpBase)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return err
+	}
+
+	cdp, err := dialCDP(ctx, pageWS)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return err
+	}
+
+	b.cmd = cmd
+	b.cdp = cdp
+	b.currentURL = "about:blank"
+	b.cookieModTime = time.Time{}
+
+	_ = cdp.call(ctx, "Page.enable", map[string]any{}, nil)
+	_ = cdp.call(ctx, "Runtime.enable", map[string]any{}, nil)
+	_ = cdp.call(ctx, "Network.enable", map[string]any{}, nil)
+	_ = cdp.call(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+		"source": `Object.defineProperty(navigator, 'webdriver', { get: () => undefined });`,
+	}, nil)
+	return nil
+}
+
+func waitPageDebuggerURL(ctx context.Context, httpBase string) (string, error) {
+	hc := &http.Client{Timeout: 3 * time.Second}
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, httpBase+"/json/list", nil)
+		if resp, err := hc.Do(req); err == nil {
+			var targets []struct {
+				Type                 string `json:"type"`
+				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&targets)
+			resp.Body.Close()
+			for _, t := range targets {
+				if t.Type == "page" && t.WebSocketDebuggerURL != "" {
+					return t.WebSocketDebuggerURL, nil
+				}
+			}
+		}
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, httpBase+"/json/new?about:blank", nil)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var created struct {
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil || created.WebSocketDebuggerURL == "" {
+		return "", errors.New("无头浏览器未能创建页面 Target")
+	}
+	return created.WebSocketDebuggerURL, nil
+}
+
+func (b *headlessBrowser) syncDiskCookiesLocked(ctx context.Context) (bool, error) {
+	if b.profileDir == "" {
+		return false, nil
+	}
+	cookiePath := filepath.Join(b.profileDir, "cookies.json")
+	st, err := os.Stat(cookiePath)
+	if err != nil {
+		return false, nil
+	}
+	if !b.cookieModTime.IsZero() && st.ModTime().Equal(b.cookieModTime) {
+		return false, nil
+	}
+	raw, err := os.ReadFile(cookiePath)
+	if err != nil {
+		return false, nil
+	}
+	var cs []dy.Cookie
+	if json.Unmarshal(raw, &cs) != nil || len(cs) == 0 {
+		return false, nil
+	}
+	cdpCookies := make([]map[string]any, 0, len(cs))
+	for _, ck := range cs {
+		if ck.Name == "" || ck.Value == "" {
+			continue
+		}
+		dom := strings.TrimSpace(ck.Domain)
+		if dom == "" {
+			dom = ".douyin.com"
+		}
+		path := ck.Path
+		if path == "" {
+			path = "/"
+		}
+		item := map[string]any{
+			"name":     ck.Name,
+			"value":    ck.Value,
+			"domain":   dom,
+			"path":     path,
+			"secure":   ck.Secure || strings.HasPrefix(dom, "."),
+			"httpOnly": ck.HTTPOnly,
+		}
+		if ck.Expires > 0 {
+			item["expires"] = float64(ck.Expires)
+		}
+		cdpCookies = append(cdpCookies, item)
+	}
+	if len(cdpCookies) > 0 {
+		if err := b.cdp.call(ctx, "Network.setCookies", map[string]any{"cookies": cdpCookies}, nil); err != nil {
+			return false, err
+		}
+	}
+	b.cookieModTime = st.ModTime()
+	return true, nil
+}
+
+func (b *headlessBrowser) evalJSLocked(ctx context.Context, bodyJS string) ([]byte, error) {
+	expr := "(async () => {\n" + bodyJS + "\n})()"
+	var rep struct {
+		Result struct {
+			Type        string          `json:"type"`
+			Subtype     string          `json:"subtype"`
+			Description string          `json:"description"`
+			Value       json.RawMessage `json:"value"`
+		} `json:"result"`
+		ExceptionDetails *struct {
+			Text      string `json:"text"`
+			Exception struct {
+				Description string `json:"description"`
+			} `json:"exception"`
+		} `json:"exceptionDetails"`
+	}
+	if err := b.cdp.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    expr,
+		"awaitPromise":  true,
+		"returnByValue": true,
+	}, &rep); err != nil {
+		return nil, err
+	}
+	if rep.ExceptionDetails != nil {
+		msg := firstNonEmptyString(rep.ExceptionDetails.Exception.Description, rep.ExceptionDetails.Text, "script error")
+		return nil, errors.New(msg)
+	}
+	if len(rep.Result.Value) == 0 {
+		return []byte("null"), nil
+	}
+	return rep.Result.Value, nil
+}
+
+func (b *headlessBrowser) readCookiesLocked(ctx context.Context, pageURL string) ([]webCookie, error) {
+	urls := []string{"https://www.douyin.com/", "https://www-hj.douyin.com/", "https://live.douyin.com/"}
+	if pageURL != "" {
+		urls = append(urls, pageURL)
+	}
+	var rep struct {
+		Cookies []struct {
+			Name   string `json:"name"`
+			Value  string `json:"value"`
+			Domain string `json:"domain"`
+			Path   string `json:"path"`
+		} `json:"cookies"`
+	}
+	if err := b.cdp.call(ctx, "Network.getCookies", map[string]any{"urls": urls}, &rep); err != nil {
+		return nil, err
+	}
+	out := make([]webCookie, 0, len(rep.Cookies))
+	for _, c := range rep.Cookies {
+		if c.Name != "" {
+			out = append(out, webCookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path})
+		}
+	}
+	return out, nil
+}
+
+func (b *headlessBrowser) armIdleTimerLocked() {
+	if b.idleTimer != nil {
+		b.idleTimer.Stop()
+	}
+	b.idleTimer = time.AfterFunc(headlessIdleTTL, func() {
+		b.close()
+	})
+}
+
+func (b *headlessBrowser) reset(wipeProfile bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.stopLocked()
+	b.cookieModTime = time.Time{}
+	if wipeProfile && b.profileDir != "" {
+		_ = os.RemoveAll(filepath.Join(b.profileDir, "headless-"+b.platform))
+	}
+}
+
+func (b *headlessBrowser) close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.stopLocked()
+}
+
+func (b *headlessBrowser) stopLocked() {
+	if b.idleTimer != nil {
+		b.idleTimer.Stop()
+		b.idleTimer = nil
+	}
+	if b.cdp != nil {
+		b.cdp.close()
+		b.cdp = nil
+	}
+	if b.cmd != nil && b.cmd.Process != nil {
+		_ = b.cmd.Process.Kill()
+		_, _ = b.cmd.Process.Wait()
+	}
+	b.cmd = nil
+	b.currentURL = ""
+}
+
+func sameOriginURL(a, b string) bool {
+	ua, ea := url.Parse(a)
+	ub, eb := url.Parse(b)
+	if ea != nil || eb != nil || ua.Scheme == "" || ub.Scheme == "" {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+}
