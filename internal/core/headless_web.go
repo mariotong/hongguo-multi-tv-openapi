@@ -610,14 +610,14 @@ func (b *headlessBrowser) handleCDPEvent(cdp *cdpConn, method string, params jso
 				}
 				b.webcastReqIDs[ev.RequestID] = true
 				b.webcastMu.Unlock()
-			case strings.Contains(ev.Response.URL, "sso.douyin.com/get_qrcode"):
+			case strings.Contains(ev.Response.URL, "get_qrcode"):
 				b.qrMu.Lock()
 				if b.qrReqKind == nil {
 					b.qrReqKind = map[string]string{}
 				}
 				b.qrReqKind[ev.RequestID] = "get"
 				b.qrMu.Unlock()
-			case strings.Contains(ev.Response.URL, "sso.douyin.com/check_qrconnect"):
+			case strings.Contains(ev.Response.URL, "check_qrconnect"):
 				b.qrMu.Lock()
 				if b.qrReqKind == nil {
 					b.qrReqKind = map[string]string{}
@@ -867,35 +867,86 @@ func (b *headlessBrowser) startDouyinQR(ctx context.Context) (token, qrURL strin
 	}
 	b.currentURL = "https://www.douyin.com/"
 
-	deadline := time.Now().Add(18 * time.Second)
-	clickedLogin := false
-	for time.Now().Before(deadline) {
+	// Wait briefly for www.douyin.com to settle so gfkadpd / SSO cookies are ready.
+	readyDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(readyDeadline) {
 		b.qrMu.Lock()
 		u, tok := b.qrURL, b.qrToken
 		b.qrMu.Unlock()
 		if u != "" {
-			if tok == "" {
-				tok = "dy-" + randHex(8)
-			}
 			return tok, u, nil
 		}
-		if !clickedLogin && time.Until(deadline) < 13*time.Second {
-			clickedLogin = true
-			_, _ = b.evalRawJSLocked(ctx, `
-const btns = [...document.querySelectorAll('button, a, div, span')];
-for (const el of btns) {
-  const txt = (el.textContent || '').trim();
-  if (txt === '登录' || txt === '立即登录') { el.click(); return true; }
-}
-return false;`)
+		ectx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		raw, rerr := b.evalRawJSLocked(ectx, "return document.readyState")
+		cancel()
+		if rerr == nil {
+			var st string
+			if json.Unmarshal(raw, &st) == nil && st == "complete" {
+				break
+			}
 		}
 		select {
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(300 * time.Millisecond):
 		case <-ctx.Done():
 			return "", "", ctx.Err()
 		}
 	}
-	return "", "", errors.New("未获取到抖音登录二维码，请稍后重试")
+	select {
+	case <-time.After(1200 * time.Millisecond):
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	}
+
+	// Check if Douyin's own modal already fetched get_qrcode; otherwise fetch it
+	// directly from sso.douyin.com inside this browser context (retry once if gfkadpd navigates).
+	b.qrMu.Lock()
+	u, tok := b.qrURL, b.qrToken
+	b.qrMu.Unlock()
+	if u != "" {
+		return tok, u, nil
+	}
+
+	var raw []byte
+	for attempt := range 2 {
+		ectx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		raw, err = b.evalRawJSLocked(ectx, `
+const r = await fetch("https://sso.douyin.com/get_qrcode/?service=" + encodeURIComponent("https://www.douyin.com") + "&need_logo=false&aid=6383&is_vcd=1&account_sdk_source=web&language=zh", {
+  credentials: "include"
+});
+const text = await r.text();
+try { return JSON.parse(text); } catch { return { raw: text.slice(0, 200), http: r.status }; }`)
+		cancel()
+		if err == nil {
+			break
+		}
+		if attempt == 0 && strings.Contains(err.Error(), "navigated") {
+			select {
+			case <-time.After(1500 * time.Millisecond):
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			}
+			continue
+		}
+		b.stopLocked()
+		return "", "", fmt.Errorf("获取抖音二维码失败：%w", err)
+	}
+	var rep struct {
+		Data struct {
+			Token    string `json:"token"`
+			IndexURL string `json:"qrcode_index_url"`
+		} `json:"data"`
+		Raw  string `json:"raw"`
+		HTTP int    `json:"http"`
+	}
+	if json.Unmarshal(raw, &rep) == nil && rep.Data.IndexURL != "" {
+		b.qrMu.Lock()
+		b.qrURL = rep.Data.IndexURL
+		b.qrToken = rep.Data.Token
+		b.qrStatus = "1"
+		b.qrMu.Unlock()
+		return rep.Data.Token, rep.Data.IndexURL, nil
+	}
+	return "", "", fmt.Errorf("未获取到抖音登录二维码（%.180s）", string(raw))
 }
 
 // pollDouyinQR checks the active server-side Douyin QR login session.
@@ -907,37 +958,84 @@ func (b *headlessBrowser) pollDouyinQR(ctx context.Context) (status string, cook
 	}
 	b.armIdleTimerForLocked(3 * time.Minute)
 
-	cs, cerr := b.readCookiesLocked(ctx, "https://www.douyin.com/")
-	if cerr == nil {
-		hasSession := false
+	checkHasSession := func() ([]webCookie, bool) {
+		cs, cerr := b.readCookiesLocked(ctx, "https://www.douyin.com/")
+		if cerr != nil {
+			return nil, false
+		}
 		for _, ck := range cs {
 			if ck.Name == "sessionid" && ck.Value != "" {
-				hasSession = true
-				break
+				return cs, true
 			}
 		}
-		if hasSession {
-			// Let bd_ticket_guard finish writing device-bound ticket cookies.
-			select {
-			case <-time.After(1200 * time.Millisecond):
-			case <-ctx.Done():
-			}
-			if fresh, ferr := b.readCookiesLocked(ctx, "https://www.douyin.com/"); ferr == nil && len(fresh) > 0 {
-				cs = fresh
-			}
-			b.armIdleTimerForLocked(headlessIdleTTL)
-			return QRConfirmed, cs, nil
-		}
+		return cs, false
+	}
+
+	if cs, ok := checkHasSession(); ok {
+		b.armIdleTimerForLocked(headlessIdleTTL)
+		return QRConfirmed, cs, nil
 	}
 
 	b.qrMu.Lock()
+	tok := b.qrToken
 	st := b.qrStatus
 	b.qrMu.Unlock()
+
+	if tok != "" {
+		ectx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		tokJSON, _ := json.Marshal(tok)
+		raw, rerr := b.evalRawJSLocked(ectx, `
+const tok = `+string(tokJSON)+`;
+const r = await fetch("https://sso.douyin.com/check_qrconnect/?service=" + encodeURIComponent("https://www.douyin.com") + "&token=" + encodeURIComponent(tok) + "&aid=6383&is_vcd=1&account_sdk_source=web&language=zh", {
+  credentials: "include"
+});
+const text = await r.text();
+try { return JSON.parse(text); } catch { return { raw: text.slice(0, 200) }; }`)
+		cancel()
+		if rerr == nil {
+			var rep struct {
+				Data struct {
+					Status      string `json:"status"`
+					RedirectURL string `json:"redirect_url"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(raw, &rep) == nil && rep.Data.Status != "" {
+				st = rep.Data.Status
+				b.qrMu.Lock()
+				b.qrStatus = st
+				b.qrMu.Unlock()
+				if st == "3" && rep.Data.RedirectURL != "" {
+					// Navigate inside the persistent browser so Douyin sets sessionid
+					// AND binds bd_ticket_guard ECDSA keys into localStorage.
+					_ = b.cdp.call(ctx, "Page.navigate", map[string]any{"url": rep.Data.RedirectURL}, nil)
+					b.currentURL = "https://www.douyin.com/"
+					waitEnd := time.Now().Add(10 * time.Second)
+					for time.Now().Before(waitEnd) {
+						if cs, ok := checkHasSession(); ok {
+							select {
+							case <-time.After(2200 * time.Millisecond):
+							case <-ctx.Done():
+							}
+							if fresh, ok2 := checkHasSession(); ok2 {
+								cs = fresh
+							}
+							b.armIdleTimerForLocked(headlessIdleTTL)
+							return QRConfirmed, cs, nil
+						}
+						select {
+						case <-time.After(350 * time.Millisecond):
+						case <-ctx.Done():
+							return QRWaiting, nil, ctx.Err()
+						}
+					}
+				}
+			}
+		}
+	}
+
 	switch st {
-	case "2":
+	case "2", "3":
 		return QRScanned, nil, nil
-	case "3":
-		return QRScanned, nil, nil // wait a beat for redirect_url to set sessionid cookie
 	case "4":
 		return QRFailed, nil, nil
 	case "5":
