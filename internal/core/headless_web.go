@@ -474,7 +474,10 @@ func (b *headlessBrowser) launchLocked(ctx context.Context) error {
 
 	_ = cdp.call(ctx, "Page.enable", map[string]any{}, nil)
 	_ = cdp.call(ctx, "Runtime.enable", map[string]any{}, nil)
-	_ = cdp.call(ctx, "Network.enable", map[string]any{}, nil)
+	_ = cdp.call(ctx, "Network.enable", map[string]any{
+		"maxResourceBufferSize": 10 << 20,
+		"maxTotalBufferSize":    20 << 20,
+	}, nil)
 	_ = cdp.call(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": `Object.defineProperty(navigator, 'webdriver', { get: () => undefined });`,
 	}, nil)

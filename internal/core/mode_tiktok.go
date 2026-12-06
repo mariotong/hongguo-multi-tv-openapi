@@ -190,6 +190,9 @@ func (m *ttMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		start = m.c.Collected
 		key = "favorites"
 	case "live":
+		if !m.c.HasSession() {
+			return FeedPage{}, ErrNeedLogin("登录 TikTok 后查看直播")
+		}
 		start = m.c.LiveRooms
 	default:
 		return FeedPage{}, errNotFound("TikTok 没有这个频道：" + q.Channel)
