@@ -416,9 +416,24 @@ func (m *dyMode) LiveDanmaku(ctx context.Context, roomID string, connected func(
 	return nil
 }
 
+func (m *dyMode) hasDeviceGuard() bool {
+	if !m.e.exposeMediaHTTP {
+		return true
+	}
+	for _, fn := range []string{"douyin-localstorage.json", "guard.json"} {
+		if st, err := os.Stat(filepath.Join(m.e.profileDir, fn)); err == nil && st.Size() > 2 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *dyMode) Interact(ctx context.Context, in Interaction) (PlayActions, error) {
 	if !m.signedIn() {
 		return PlayActions{}, ErrNeedLogin("登录抖音后才能点赞、收藏、关注")
+	}
+	if !m.hasDeviceGuard() {
+		return PlayActions{}, ErrUnsupported("抖音服务端写入需要设备签名密钥（security-sdk localStorage），已阻止本次操作以防止抖音踢出当前登录态")
 	}
 	v, ok := m.videos.get(in.ID)
 	if !ok || (in.Action == "follow" && v.AuthorUID == "") {
@@ -477,8 +492,7 @@ func (m *dyMode) Auth(context.Context) AuthState {
 	m.mu.Lock()
 	acc := m.account
 	m.mu.Unlock()
-	canQR := m.e.exposeMediaHTTP && m.e.headlessPool() != nil && m.e.headlessPool().available()
-	return AuthState{SignedIn: signed, Account: acc, CanQR: canQR, CanImport: true}
+	return AuthState{SignedIn: signed, Account: acc, CanQR: false, CanImport: true}
 }
 
 func (m *dyMode) QRStart(ctx context.Context) (QRStart, error) {
@@ -554,8 +568,33 @@ func (m *dyMode) QRPoll(ctx context.Context, _ string) (QRPoll, error) {
 }
 
 // ImportAuth takes cookies.json as the desktop keeps it (a JSON array of
-// cookies), or what a browser exports.
+// cookies), Copy as cURL, Cookie header, or a JSON bundle containing
+// {"cookies": ..., "localStorage": {"security-sdk/...": "..."}}.
 func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
+	var bundle struct {
+		Cookies      json.RawMessage   `json:"cookies"`
+		LocalStorage map[string]string `json:"localStorage"`
+	}
+	if json.Unmarshal(raw, &bundle) == nil && (len(bundle.LocalStorage) > 0 || len(bundle.Cookies) > 0) {
+		if len(bundle.LocalStorage) > 0 && m.e.profileDir != "" {
+			if lsBytes, err := json.Marshal(bundle.LocalStorage); err == nil {
+				_ = os.MkdirAll(m.e.profileDir, 0o700)
+				_ = os.WriteFile(filepath.Join(m.e.profileDir, "douyin-localstorage.json"), lsBytes, 0o600)
+			}
+		}
+		if len(bundle.Cookies) == 0 {
+			if hp := m.e.headlessPool(); hp != nil {
+				hp.reset(m.e.profileDir, "douyin", false)
+			}
+			return m.Auth(context.Background()), nil
+		}
+		var cookieStr string
+		if json.Unmarshal(bundle.Cookies, &cookieStr) == nil {
+			raw = []byte(cookieStr)
+		} else {
+			raw = bundle.Cookies
+		}
+	}
 	var cs []dy.Cookie
 	if json.Unmarshal(raw, &cs) != nil || len(cs) == 0 {
 		var err error

@@ -357,6 +357,21 @@ func (b *headlessBrowser) ensurePageLocked(ctx context.Context, targetURL string
 		}
 	}
 	// Give Douyin's security SDK (bd-ticket-guard / webmssdk) a brief settle window after navigation.
+	if b.platform == "douyin" && b.profileDir != "" && strings.HasPrefix(targetURL, "https://www.douyin.com") {
+		if rawLS, err := os.ReadFile(filepath.Join(b.profileDir, "douyin-localstorage.json")); err == nil && len(rawLS) > 2 {
+			lsArg, _ := json.Marshal(string(rawLS))
+			ectx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			_, _ = b.evalRawJSLocked(ectx, `
+try {
+  const m = JSON.parse(`+string(lsArg)+`);
+  for (const [k, v] of Object.entries(m)) {
+    if (typeof v === "string") localStorage.setItem(k, v);
+  }
+} catch {}
+return true;`)
+			cancel()
+		}
+	}
 	select {
 	case <-time.After(1200 * time.Millisecond):
 	case <-ctx.Done():
