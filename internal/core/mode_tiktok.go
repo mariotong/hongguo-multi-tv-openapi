@@ -207,6 +207,9 @@ func (m *ttMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		next  string
 	)
 	timeout := 14 * time.Second
+	if m.c.HasSession() {
+		timeout = 30 * time.Second
+	}
 	if q.Channel == "live" {
 		timeout = 35 * time.Second
 	}

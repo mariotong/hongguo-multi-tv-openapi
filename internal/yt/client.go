@@ -266,7 +266,7 @@ func (c *Client) browseTopic(ctx context.Context, browseID, continuation string)
 	if continuation != "" {
 		body = map[string]any{"continuation": continuation}
 	}
-	doc, err := c.postInnerTube(ctx, "browse", body)
+	doc, err := c.postAuthInnerTube(ctx, "browse", body)
 	if err != nil {
 		return nil, "", err
 	}
