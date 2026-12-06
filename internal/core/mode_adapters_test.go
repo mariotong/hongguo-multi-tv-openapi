@@ -856,4 +856,26 @@ func TestDouyinChannelsAndAuthGating(t *testing.T) {
 			t.Fatalf("channel %s without login = %d (%+v), want 401", authCh, code, errEnv)
 		}
 	}
+
+	var ttChs struct {
+		Channels []ChannelTab `json:"channels"`
+	}
+	if code := call(t, c, "GET", "/api/v1/modes/tiktok/channels", nil, &ttChs); code != http.StatusOK {
+		t.Fatalf("tiktok channels status = %d", code)
+	}
+	ttIDs := make([]string, 0, len(ttChs.Channels))
+	for _, ch := range ttChs.Channels {
+		ttIDs = append(ttIDs, ch.ID)
+	}
+	for _, want := range []string{"foryou", "explore", "live", "following", "likes", "favorites"} {
+		if !slices.Contains(ttIDs, want) {
+			t.Fatalf("tiktok channels %v missing %q", ttIDs, want)
+		}
+	}
+	for _, authCh := range []string{"following", "likes", "favorites"} {
+		var errEnv struct{ Error Error }
+		if code := call(t, c, "GET", "/api/v1/modes/tiktok/feed?channel="+authCh, nil, &errEnv); code != http.StatusUnauthorized {
+			t.Fatalf("tiktok channel %s without login = %d (%+v), want 401", authCh, code, errEnv)
+		}
+	}
 }

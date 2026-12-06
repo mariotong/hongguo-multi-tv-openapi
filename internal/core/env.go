@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -61,6 +62,20 @@ func (e *env) headlessPool() *headlessPool {
 		e.shared.headless = newHeadlessPool()
 	}
 	return e.shared.headless
+}
+
+func (e *env) profileDirFor(platform string) string {
+	switch platform {
+	case "tiktok":
+		if e.dataDir != "" {
+			return filepath.Join(e.dataDir, "TikTok")
+		}
+	case "youtube":
+		if e.dataDir != "" {
+			return filepath.Join(e.dataDir, "YouTube")
+		}
+	}
+	return e.profileDir
 }
 
 // offloader is the paired desktop's heavy work: its Douyin and TikTok pages

@@ -133,6 +133,8 @@ type Client struct {
 	webUA             atomic.Value // string captured from WebView navigator.userAgent
 	region            atomic.Value // string, e.g. "US"
 	lang              atomic.Value // string, e.g. "en"
+	configDir         string
+	preferDirectAnon  bool
 	bootstrapMu       sync.Mutex
 	bootstrappedAt    time.Time
 	exploreSeq        atomic.Uint32
@@ -140,7 +142,12 @@ type Client struct {
 
 // New creates a TikTok client, loading saved cookies if present.
 func New() (*Client, error) {
-	c := &Client{baseURL: BaseURL}
+	return NewAt("")
+}
+
+// NewAt creates a TikTok client storing cookies.json inside configDir (or the default user config dir when empty).
+func NewAt(configDir string) (*Client, error) {
+	c := &Client{baseURL: BaseURL, configDir: strings.TrimSpace(configDir)}
 	tr := newTransport(c.proxyFor)
 	c.http = &http.Client{Timeout: 45 * time.Second, Transport: tr}
 	c.media = &http.Client{Transport: tr}
@@ -151,6 +158,10 @@ func New() (*Client, error) {
 	}
 	return c, nil
 }
+
+// SetPreferDirectAnon tries pure-Go HTTP before headless WebView for anonymous GET reads,
+// falling back to the attached WebView only when TikTok demands browser signing.
+func (c *Client) SetPreferDirectAnon(v bool) { c.preferDirectAnon = v }
 
 // SetBaseURLForTest overrides the API base URL in tests.
 func (c *Client) SetBaseURLForTest(raw string) { c.baseURL = raw }
@@ -208,9 +219,16 @@ func cookieFile() (string, error) {
 	return filepath.Join(dir, "TikTok", "cookies.json"), nil
 }
 
+func (c *Client) cookieFilePath() (string, error) {
+	if c.configDir != "" {
+		return filepath.Join(c.configDir, "cookies.json"), nil
+	}
+	return cookieFile()
+}
+
 // ReloadCookies reads TikTok/cookies.json into memory.
 func (c *Client) ReloadCookies() error {
-	path, err := cookieFile()
+	path, err := c.cookieFilePath()
 	if err != nil {
 		return err
 	}
@@ -238,7 +256,7 @@ func (c *Client) SaveCookies(cs []dy.Cookie) error {
 	if bytes.Equal(b, c.savedCookies) {
 		return nil
 	}
-	file, err := cookieFile()
+	file, err := c.cookieFilePath()
 	if err != nil {
 		return err
 	}
@@ -261,7 +279,7 @@ func (c *Client) Logout() error {
 	c.savedCookies = nil
 	c.cookieSaveMu.Unlock()
 	c.login.Store(&login{})
-	if p, err := cookieFile(); err == nil {
+	if p, err := c.cookieFilePath(); err == nil {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -349,10 +367,20 @@ func (c *Client) commonQuery(extra string) string {
 // inside the same-origin page so TikTok's own security scripts sign it.
 func (c *Client) call(method, path, extra, body string) ([]byte, error) {
 	relURL := path + "?" + c.commonQuery(extra)
+	fullURL := strings.TrimRight(c.baseURL, "/") + relURL
+	if c.preferDirectAnon && method == http.MethodGet && !c.HasSession() {
+		b, err := c.callDirect(method, fullURL, body)
+		if err == nil && checkTikTokStatus(b) == nil {
+			return b, nil
+		}
+		if w := c.getWeb(); w != nil {
+			return c.callViaWeb(w, method, relURL, body)
+		}
+		return b, err
+	}
 	if w := c.getWeb(); w != nil {
 		return c.callViaWeb(w, method, relURL, body)
 	}
-	fullURL := strings.TrimRight(c.baseURL, "/") + relURL
 	return c.callDirect(method, fullURL, body)
 }
 
@@ -808,7 +836,7 @@ var exploreCategories = []int{120, 119, 100, 101, 104, 105, 111, 112}
 // Feed returns the next batch of For You recommended videos, falling back to
 // TikTok's explore feed and finally the page's hydrated SSR item list.
 func (c *Client) Feed() ([]dy.Video, error) {
-	if c.getWeb() == nil && !c.HasSession() && strings.HasPrefix(c.baseURL, "https://www.tiktok.com") {
+	if (c.getWeb() == nil || c.preferDirectAnon) && !c.HasSession() && strings.HasPrefix(c.baseURL, "https://www.tiktok.com") {
 		cat := exploreCategories[int(c.exploreSeq.Add(1)-1)%len(exploreCategories)]
 		if vs, err := c.fetchItemList("/api/explore/item_list/", fmt.Sprintf("count=16&categoryType=%d", cat)); err == nil && len(vs) > 0 {
 			return vs, nil
@@ -828,6 +856,34 @@ func (c *Client) Feed() ([]dy.Video, error) {
 		return ssr, nil
 	}
 	return nil, err
+}
+
+// ExploreFeed pages through a specific TikTok Explore category (e.g. 119 Comedy, 120 Popular).
+func (c *Client) ExploreFeed(categoryType int) dy.Pager[dy.Video] {
+	if categoryType <= 0 {
+		categoryType = 120
+	}
+	seen := map[string]bool{}
+	stale := 0
+	return pager(func() ([]dy.Video, bool, error) {
+		vs, err := c.fetchItemList("/api/explore/item_list/", fmt.Sprintf("count=16&categoryType=%d", categoryType))
+		if err != nil {
+			return nil, false, err
+		}
+		out := make([]dy.Video, 0, len(vs))
+		for _, v := range vs {
+			if v.ID != "" && !seen[v.ID] {
+				seen[v.ID] = true
+				out = append(out, v)
+			}
+		}
+		if len(out) == 0 {
+			stale++
+		} else {
+			stale = 0
+		}
+		return out, stale < 2, nil
+	})
 }
 
 func (c *Client) extractPageItems() ([]dy.Video, error) {

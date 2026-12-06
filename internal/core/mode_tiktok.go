@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,16 +31,20 @@ type ttMode struct {
 	mu      sync.Mutex
 	region  string
 	account string
+	secUID  string
 }
 
 func newTTMode(e *env) (adapter, error) {
-	c, err := tiktok.New() // cookies under os.UserConfigDir()/TikTok
+	cfgDir := ""
+	if e.exposeMediaHTTP {
+		cfgDir = e.profileDirFor("tiktok")
+	}
+	c, err := tiktok.NewAt(cfgDir)
 	if err != nil {
 		return nil, ErrUpstream(fmt.Errorf("TikTok 初始化失败：%w", err))
 	}
-	if !e.exposeMediaHTTP {
-		c.SetWeb(e.Web("tiktok"))
-	}
+	c.SetWeb(e.Web("tiktok"))
+	c.SetPreferDirectAnon(e.exposeMediaHTTP)
 	if p := strings.TrimSpace(e.settings.Get().ProxyURL); p != "" {
 		if err := c.SetProxy(p); err != nil {
 			return nil, errBadRequest(err.Error())
@@ -98,25 +103,92 @@ func (m *ttMode) err(err error) error {
 	return overseasErr(m.e, "TikTok", err)
 }
 
+func (m *ttMode) selfSecUID() (string, error) {
+	m.mu.Lock()
+	if m.secUID != "" {
+		uid := m.secUID
+		m.mu.Unlock()
+		return uid, nil
+	}
+	m.mu.Unlock()
+	u, err := m.c.Self()
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	m.secUID = u.ID
+	if u.Name != "" {
+		m.account = u.Name
+	}
+	m.mu.Unlock()
+	return u.ID, nil
+}
+
 var ttChannels = []ChannelTab{
 	{ID: "foryou", Title: "For You", Kind: "short_feed"},
-	{ID: "following", Title: "关注", Kind: "grid"},
+	{ID: "explore", Title: "探索", Kind: "grid"},
 	{ID: "live", Title: "直播", Kind: "live"},
+	{ID: "following", Title: "关注", Kind: "grid"},
+	{ID: "likes", Title: "喜欢", Kind: "grid"},
+	{ID: "favorites", Title: "收藏", Kind: "grid"},
 }
+
+var ttExploreFilters = []FilterGroup{{
+	Key:   "cat",
+	Label: "分类",
+	Options: []FilterOption{
+		{Value: "120", Label: "热门"},
+		{Value: "119", Label: "搞笑"},
+		{Value: "104", Label: "游戏"},
+		{Value: "111", Label: "美食"},
+		{Value: "105", Label: "运动"},
+		{Value: "100", Label: "动漫"},
+		{Value: "101", Label: "科技"},
+		{Value: "112", Label: "萌宠"},
+	},
+}}
 
 func (m *ttMode) Channels(context.Context) ([]ChannelTab, error) { return ttChannels, nil }
 
 func (m *ttMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	m.syncRegion()
-	var start func() dy.Pager[dy.Video]
+	var (
+		start   func() dy.Pager[dy.Video]
+		filters []FilterGroup
+	)
+	key := q.Channel
 	switch q.Channel {
 	case "", "foryou":
 		start = func() dy.Pager[dy.Video] { return m.c.Feed }
+	case "explore":
+		cat := 120
+		if n, err := strconv.Atoi(q.Filter.Get("cat")); err == nil && n > 0 {
+			cat = n
+		}
+		start = func() dy.Pager[dy.Video] { return m.c.ExploreFeed(cat) }
+		key = "explore:" + strconv.Itoa(cat)
+		filters = ttExploreFilters
 	case "following":
 		if !m.c.HasSession() {
 			return FeedPage{}, ErrNeedLogin("登录 TikTok 后查看关注")
 		}
 		start = m.c.FollowFeed
+	case "likes", "liked":
+		if !m.c.HasSession() {
+			return FeedPage{}, ErrNeedLogin("登录 TikTok 后查看喜欢列表")
+		}
+		secUID, err := m.selfSecUID()
+		if err != nil {
+			return FeedPage{}, m.err(err)
+		}
+		start = func() dy.Pager[dy.Video] { return m.c.Liked(secUID) }
+		key = "likes:" + secUID
+	case "favorites", "collect":
+		if !m.c.HasSession() {
+			return FeedPage{}, ErrNeedLogin("登录 TikTok 后查看收藏列表")
+		}
+		start = m.c.Collected
+		key = "favorites"
 	case "live":
 		start = m.c.LiveRooms
 	default:
@@ -124,17 +196,21 @@ func (m *ttMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	}
 	isForYou := q.Channel == "" || q.Channel == "foryou"
 	skipLive := q.Channel != "live" && q.Filter.Get("includeLive") != "1" && (m.e.settings.Get().SkipLive || isForYou)
-	allowRestart := isForYou
+	allowRestart := isForYou || q.Channel == "explore"
 	var (
 		cards []MediaCard
 		seen  = map[string]bool{}
 		cur   = q.Cursor
 		next  string
 	)
-	feedCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+	timeout := 14 * time.Second
+	if q.Channel == "live" {
+		timeout = 35 * time.Second
+	}
+	feedCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for round := range 2 {
-		vs, n, err := m.pages.pageOpt(feedCtx, q.Channel, cur, start, allowRestart)
+		vs, n, err := m.pages.pageOpt(feedCtx, key, cur, start, allowRestart)
 		if err != nil {
 			if len(cards) > 0 {
 				next = cur
@@ -157,7 +233,7 @@ func (m *ttMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	if cards == nil {
 		cards = []MediaCard{}
 	}
-	return FeedPage{Items: cards, NextCursor: next, HasMore: next != ""}, nil
+	return FeedPage{Items: cards, Filters: filters, NextCursor: next, HasMore: next != ""}, nil
 }
 
 func (m *ttMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
@@ -292,11 +368,16 @@ func ttVTT(cues, translated []tiktok.SubtitleCue) string {
 	return ytVTT(ys, ts)
 }
 
-func (m *ttMode) Interact(_ context.Context, in Interaction) (PlayActions, error) {
+func (m *ttMode) Interact(ctx context.Context, in Interaction) (PlayActions, error) {
 	if !m.c.HasSession() {
 		return PlayActions{}, ErrNeedLogin("登录 TikTok 后才能点赞、收藏、关注")
 	}
-	v, _ := m.videos.get(in.ID)
+	v, ok := m.videos.get(in.ID)
+	if !ok || (in.Action == "follow" && v.AuthorUID == "" && v.AuthorID == "") {
+		if fetched, ferr := m.video(ctx, in.ID); ferr == nil {
+			v = fetched
+		}
+	}
 	sec := firstNonEmptyString(in.AuthorID, v.AuthorID)
 	var err error
 	switch in.Action {
@@ -322,6 +403,7 @@ func (m *ttMode) Interact(_ context.Context, in Interaction) (PlayActions, error
 	if v.ID != "" {
 		m.videos.put(cardID(v), v)
 	}
+	m.pages.clear()
 	return shortActions(v, true), nil
 }
 
@@ -333,7 +415,7 @@ func (m *ttMode) Auth(context.Context) AuthState {
 }
 
 func (m *ttMode) QRStart(context.Context) (QRStart, error) {
-	return QRStart{}, ErrUnsupported("TikTok 登录要在网页里完成，电视上做不到：请在电脑版 MyDouyin 登录后用「客厅伴侣」同步，或在手机遥控页导入 Cookie")
+	return QRStart{}, ErrUnsupported("TikTok 请打开「手机遥控」扫码向服务端导入 Cookie（所有设备共享）")
 }
 
 // ImportAuth takes TikTok's cookies as a browser exports them (JSON array,
@@ -349,12 +431,17 @@ func (m *ttMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 	if err := m.c.SaveCookies(cs); err != nil {
 		return AuthState{}, err
 	}
-	acc := ""
+	if hp := m.e.headlessPool(); hp != nil {
+		hp.reset(m.e.profileDirFor("tiktok"), "tiktok", false)
+	}
+	m.pages.clear()
+	acc, sec := "", ""
 	if u, err := m.c.Self(); err == nil {
-		acc = u.Name
+		acc, sec = u.Name, u.ID
 	}
 	m.mu.Lock()
 	m.account = acc
+	m.secUID = sec
 	m.mu.Unlock()
 	return AuthState{SignedIn: true, Account: acc, CanImport: true}, nil
 }
@@ -362,7 +449,12 @@ func (m *ttMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 func (m *ttMode) Logout(context.Context) error {
 	m.mu.Lock()
 	m.account = ""
+	m.secUID = ""
 	m.mu.Unlock()
+	m.pages.clear()
+	if hp := m.e.headlessPool(); hp != nil {
+		hp.reset(m.e.profileDirFor("tiktok"), "tiktok", true)
+	}
 	return m.c.Logout()
 }
 

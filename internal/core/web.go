@@ -54,7 +54,11 @@ func (w *brokerWeb) run(ctx context.Context, op, js string) (WebResult, error) {
 	// when installed (idle auto-reclaimed after 90 s).
 	if w.e.exposeMediaHTTP {
 		if hp := w.e.headlessPool(); hp != nil && hp.available() {
-			return hp.get(w.e.profileDir, w.platform).run(ctx, op, w.page(), js)
+			proxyURL := ""
+			if w.platform == "tiktok" || w.platform == "youtube" {
+				proxyURL = strings.TrimSpace(w.e.settings.Get().ProxyURL)
+			}
+			return hp.get(w.e.profileDirFor(w.platform), w.platform, proxyURL).run(ctx, op, w.page(), js)
 		}
 		return WebResult{}, ErrNeedCompanion("服务端未启用无头浏览器，请在「设置 → 账号」完成网页登录或导入 Cookie")
 	}

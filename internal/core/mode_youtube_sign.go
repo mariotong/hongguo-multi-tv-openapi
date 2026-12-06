@@ -26,10 +26,11 @@ import (
 // Node+JSDOM worker when available, else the TV's own WebView over the native
 // bridge, else there is no way.
 type ytSigner struct {
-	e      *env
-	runner *ytNodeRunner
-	node   *ytWebSigner
-	web    *ytWebSigner
+	e        *env
+	runner   *ytNodeRunner
+	node     *ytWebSigner
+	headless *ytWebSigner
+	web      *ytWebSigner
 }
 
 func newYTSigner(e *env, svc yt.Service) *ytSigner {
@@ -41,7 +42,24 @@ func newYTSigner(e *env, svc yt.Service) *ytSigner {
 		s.runner = runner
 		s.node = &ytWebSigner{e: e, svc: svc, evalFn: runner.Eval}
 	}
+	if e.exposeMediaHTTP {
+		if hp := e.headlessPool(); hp != nil && hp.available() {
+			s.headless = &ytWebSigner{
+				e:   e,
+				svc: svc,
+				evalFn: func(ctx context.Context, js string) ([]byte, error) {
+					proxyURL := strings.TrimSpace(e.settings.Get().ProxyURL)
+					r, err := hp.get(e.profileDirFor("youtube"), "youtube", proxyURL).run(ctx, "eval", ytSignPage, js)
+					return r.Value, err
+				},
+			}
+		}
+	}
 	return s
+}
+
+func (s *ytSigner) canBridge() bool {
+	return !s.e.exposeMediaHTTP && s.e.bridge.Connected()
 }
 
 func (s *ytSigner) Close() {
@@ -65,17 +83,23 @@ func (s *ytSigner) prepare(ctx context.Context, ws *yt.WatchSession) (string, []
 			}
 			return u, r.PoToken, nil
 		}
-		if s.node == nil && !s.e.bridge.Connected() {
+		if s.node == nil && s.headless == nil && !s.canBridge() {
 			return "", nil, err
 		}
 	}
 	if s.node != nil {
 		u, po, err := s.node.prepare(ctx, ws)
-		if err == nil || !s.e.bridge.Connected() {
+		if err == nil || (s.headless == nil && !s.canBridge()) {
 			return u, po, err
 		}
 	}
-	if s.e.bridge.Connected() {
+	if s.headless != nil {
+		u, po, err := s.headless.prepare(ctx, ws)
+		if err == nil || !s.canBridge() {
+			return u, po, err
+		}
+	}
+	if s.canBridge() {
 		return s.web.prepare(ctx, ws)
 	}
 	return "", nil, errNoYTSigner()
@@ -91,17 +115,23 @@ func (s *ytSigner) mintPo(ctx context.Context, videoID string) ([]byte, error) {
 		if err == nil {
 			err = errors.New("伴侣没有返回播放凭据")
 		}
-		if s.node == nil && !s.e.bridge.Connected() {
+		if s.node == nil && s.headless == nil && !s.canBridge() {
 			return nil, err
 		}
 	}
 	if s.node != nil {
 		po, err := s.node.mintPo(ctx, videoID)
-		if err == nil || !s.e.bridge.Connected() {
+		if err == nil || (s.headless == nil && !s.canBridge()) {
 			return po, err
 		}
 	}
-	if s.e.bridge.Connected() {
+	if s.headless != nil {
+		po, err := s.headless.mintPo(ctx, videoID)
+		if err == nil || !s.canBridge() {
+			return po, err
+		}
+	}
+	if s.canBridge() {
 		return s.web.mintPo(ctx, videoID)
 	}
 	return nil, errNoYTSigner()
@@ -120,17 +150,23 @@ func (s *ytSigner) solveN(ctx context.Context, jsURL, origN string) (string, err
 		if err == nil {
 			err = errors.New("伴侣没有解出 n 参数")
 		}
-		if s.node == nil && !s.e.bridge.Connected() {
+		if s.node == nil && s.headless == nil && !s.canBridge() {
 			return "", err
 		}
 	}
 	if s.node != nil {
 		n, err := s.node.solveN(ctx, jsURL, origN)
-		if err == nil || !s.e.bridge.Connected() {
+		if err == nil || (s.headless == nil && !s.canBridge()) {
 			return n, err
 		}
 	}
-	if s.e.bridge.Connected() {
+	if s.headless != nil {
+		n, err := s.headless.solveN(ctx, jsURL, origN)
+		if err == nil || !s.canBridge() {
+			return n, err
+		}
+	}
+	if s.canBridge() {
 		return s.web.solveN(ctx, jsURL, origN)
 	}
 	return "", errNoYTSigner()

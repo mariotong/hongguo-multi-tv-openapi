@@ -41,7 +41,7 @@ type ytNodeResp struct {
 }
 
 // discoverYTNodeRunner finds a local Node.js + JSDOM worker if present on the
-// host (e.g. /opt/hongguo-multi-tv-openapi/yt-signer/{node,worker.js} on OCI).
+// host (e.g. ./yt-signer/{node,worker.js} next to the server binary).
 // Returns nil when unavailable (for example on Android TV local cores).
 func discoverYTNodeRunner() *ytNodeRunner {
 	scriptPath := strings.TrimSpace(os.Getenv("MULTI_TV_YT_SIGNER_SCRIPT"))

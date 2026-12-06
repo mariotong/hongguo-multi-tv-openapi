@@ -291,17 +291,30 @@ for (let i = 0; i < n; i++) {
   u.searchParams.set("content_type", "0");
   u.searchParams.set("req_from", "pc_web_suggested_host");
   u.searchParams.set("max_time", String(mt));
-  let r, text;
+  let status = 0, text = "";
   try {
-    r = await fetch(u.toString(), { credentials: "include", headers: { accept: "application/json, text/plain, */*" } });
-    text = await r.text();
-  } catch (e) {
-    if (pages.length) break;
-    return { why: "fetch: " + e };
+    const r = await fetch(u.toString(), { credentials: "include", headers: { accept: "application/json, text/plain, */*" } });
+    if (r && typeof r.text === "function") {
+      status = r.status;
+      text = await r.text();
+    }
+  } catch {}
+  if (!text || status !== 200) {
+    const xr = await new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("GET", u.toString(), true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("Accept", "application/json, text/plain, */*");
+      xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText || "" });
+      xhr.onerror = () => resolve({ status: 0, text: "" });
+      xhr.send();
+    });
+    status = xr.status;
+    text = xr.text;
   }
-  if (!r || r.status !== 200) {
+  if (status !== 200 || !text) {
     if (pages.length) break;
-    return { why: "HTTP " + (r ? r.status : 0) };
+    return { why: "HTTP " + status };
   }
   pages.push(text);
   let d;
@@ -313,7 +326,7 @@ for (let i = 0; i < n; i++) {
 return { pages };`
 
 // livePages is how many pages of rooms one trip to the LIVE page brings.
-const livePages = 3
+const livePages = 2
 
 // liveFeed fetches up to livePages pages of webcast/feed/ from the LIVE page
 // and puts the WebView back where it was.

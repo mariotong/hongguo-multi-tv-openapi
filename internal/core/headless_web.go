@@ -72,16 +72,18 @@ func (p *headlessPool) available() bool {
 	return findHeadlessChrome() != ""
 }
 
-func (p *headlessPool) get(profileDir, platform string) *headlessBrowser {
+func (p *headlessPool) get(profileDir, platform, proxyURL string) *headlessBrowser {
 	key := profileDir + "|" + platform
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if b, ok := p.browsers[key]; ok {
+		b.setProxy(proxyURL)
 		return b
 	}
 	b := &headlessBrowser{
 		profileDir: profileDir,
 		platform:   platform,
+		proxyURL:   proxyURL,
 	}
 	p.browsers[key] = b
 	return b
@@ -239,6 +241,7 @@ type headlessBrowser struct {
 	platform   string
 
 	mu            sync.Mutex
+	proxyURL      string
 	cmd           *exec.Cmd
 	cdp           *cdpConn
 	currentURL    string
@@ -246,10 +249,25 @@ type headlessBrowser struct {
 	idleTimer     *time.Timer
 }
 
+func (b *headlessBrowser) setProxy(raw string) {
+	raw = strings.TrimSpace(raw)
+	b.mu.Lock()
+	if b.proxyURL != raw {
+		b.proxyURL = raw
+		b.stopLocked()
+	}
+	b.mu.Unlock()
+}
+
 func (b *headlessBrowser) run(ctx context.Context, op, pageURL, js string) (WebResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	defer b.armIdleTimerLocked()
+
+	// Avoid cold-starting and loading default pageURL just to ask where an unstarted browser is.
+	if b.cmd == nil && op == "eval" && (js == "return location.href" || js == "return location.pathname") {
+		return WebResult{Value: []byte(`""`)}, nil
+	}
 
 	if err := b.ensurePageLocked(ctx, pageURL, op == "load"); err != nil {
 		b.stopLocked()
@@ -336,6 +354,10 @@ func (b *headlessBrowser) launchLocked(ctx context.Context) error {
 	_ = os.Remove(filepath.Join(userDataDir, "SingletonCookie"))
 	_ = os.Remove(filepath.Join(userDataDir, "SingletonSocket"))
 
+	lang := "zh-CN"
+	if b.platform == "tiktok" || b.platform == "youtube" {
+		lang = "en-US"
+	}
 	args := []string{
 		"--headless",
 		"--no-sandbox",
@@ -353,12 +375,15 @@ func (b *headlessBrowser) launchLocked(ctx context.Context) error {
 		"--js-flags=--max-old-space-size=128",
 		"--blink-settings=imagesEnabled=false",
 		"--window-size=1280,800",
-		"--lang=zh-CN",
+		"--lang=" + lang,
 		"--user-agent=" + headlessUA,
 		"--user-data-dir=" + userDataDir,
 		"--remote-debugging-port=0",
-		"about:blank",
 	}
+	if b.proxyURL != "" {
+		args = append(args, "--proxy-server="+b.proxyURL)
+	}
+	args = append(args, "about:blank")
 
 	cmd := exec.Command(bin, args...)
 	stderr, err := cmd.StderrPipe()
@@ -492,6 +517,13 @@ func (b *headlessBrowser) syncDiskCookiesLocked(ctx context.Context) (bool, erro
 	if json.Unmarshal(raw, &cs) != nil || len(cs) == 0 {
 		return false, nil
 	}
+	defaultDomain := ".douyin.com"
+	switch b.platform {
+	case "tiktok":
+		defaultDomain = ".tiktok.com"
+	case "youtube":
+		defaultDomain = ".youtube.com"
+	}
 	cdpCookies := make([]map[string]any, 0, len(cs))
 	for _, ck := range cs {
 		if ck.Name == "" || ck.Value == "" {
@@ -499,7 +531,7 @@ func (b *headlessBrowser) syncDiskCookiesLocked(ctx context.Context) (bool, erro
 		}
 		dom := strings.TrimSpace(ck.Domain)
 		if dom == "" {
-			dom = ".douyin.com"
+			dom = defaultDomain
 		}
 		path := ck.Path
 		if path == "" {
@@ -561,7 +593,15 @@ func (b *headlessBrowser) evalJSLocked(ctx context.Context, bodyJS string) ([]by
 }
 
 func (b *headlessBrowser) readCookiesLocked(ctx context.Context, pageURL string) ([]webCookie, error) {
-	urls := []string{"https://www.douyin.com/", "https://www-hj.douyin.com/", "https://live.douyin.com/"}
+	var urls []string
+	switch b.platform {
+	case "tiktok":
+		urls = []string{"https://www.tiktok.com/", "https://webcast.tiktok.com/"}
+	case "youtube":
+		urls = []string{"https://www.youtube.com/"}
+	default:
+		urls = []string{"https://www.douyin.com/", "https://www-hj.douyin.com/", "https://live.douyin.com/"}
+	}
 	if pageURL != "" {
 		urls = append(urls, pageURL)
 	}
