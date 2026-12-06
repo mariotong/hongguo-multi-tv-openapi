@@ -132,7 +132,16 @@ func (c *Core) handle(fn endpoint) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		v, err := fn(r)
 		if err != nil {
-			writeError(w, asError(err))
+			ae := asError(err)
+			// Cloudflare intercepts origin 502/504 and replaces JSON bodies with
+			// plain-text "error code: 502". Use 503 on OpenAPI servers so TV
+			// clients always receive the structured JSON error message & action.
+			if c.env != nil && c.env.exposeMediaHTTP && (ae.Status == http.StatusBadGateway || ae.Status == http.StatusGatewayTimeout) {
+				cp := *ae
+				cp.Status = http.StatusServiceUnavailable
+				ae = &cp
+			}
+			writeError(w, ae)
 			return
 		}
 		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
@@ -251,7 +260,7 @@ func (c *Core) modeInfo(ctx context.Context, m Mode) ModeInfo {
 	a := c.signInMode(m)
 	if a == nil {
 		info.Ready = true
-		info.NeedsProxy = m == ModeYouTube || m == ModeTikTok
+		info.NeedsProxy = (m == ModeYouTube || m == ModeTikTok) && noOverseasProxy(c.env)
 		return info
 	}
 	live := a.Info(ctx)

@@ -182,7 +182,8 @@ func (c *Client) postInnerTubeAs(ctx context.Context, path string, body map[stri
 	if cookie != "" {
 		req.Header.Set("Cookie", cookie)
 		req.Header.Set("X-Origin", defaultBaseURL)
-		req.Header.Set("X-Goog-AuthUser", "0")
+		req.Header.Set("X-Goog-AuthUser", c.webAuthUser())
+		req.Header.Set("X-YouTube-Bootstrap-Logged-In", "true")
 		if h := sapisidHash(cookie, defaultBaseURL, time.Now()); h != "" {
 			req.Header.Set("Authorization", h)
 		}
@@ -564,10 +565,10 @@ func playability(player map[string]any) string {
 // with the web sign-in when YouTube wants one and there is one.
 func (c *Client) loadWatchPage(ctx context.Context, path string) (watchPage, error) {
 	wp, err := c.readWatchPage(ctx, path, "")
-	if err != nil || playability(wp.player) != "LOGIN_REQUIRED" || c.cfg.WebCookies == nil {
+	if err != nil || playability(wp.player) != "LOGIN_REQUIRED" {
 		return wp, err
 	}
-	cookie := c.cfg.WebCookies()
+	cookie := c.webCookie()
 	if cookie == "" {
 		return wp, nil
 	}
@@ -682,6 +683,32 @@ func (c *Client) watchViaPlayer(ctx context.Context, id string, sts int, jsURL s
 		return sess, true
 	}
 	if sess.NeedSignIn {
+		if cookie := c.webCookie(); cookie != "" {
+			if signedResp, serr := c.postInnerTubeAs(ctx, "player", map[string]any{
+				"videoId":        id,
+				"contentCheckOk": true,
+				"racyCheckOk":    true,
+				"playbackContext": map[string]any{
+					"contentPlaybackContext": map[string]any{
+						"signatureTimestamp": sts,
+					},
+				},
+			}, cookie); serr == nil {
+				signedSess := &WatchSession{
+					VideoID:        id,
+					ClientVersion:  cver,
+					VisitorData:    vis,
+					PlayerJSURL:    jsURL,
+					DetailPending:  true,
+					AccountPending: c.hasOAuth(),
+				}
+				populateWatchFromPlayer(signedSess, signedResp)
+				if signedSess.PlayabilityErr == "" && (signedSess.ServerABRURL != "" || signedSess.HLSManifestURL != "" || hasDirectFormatURL(signedSess.Formats)) {
+					signedSess.Detail.Chapters = parseChapters(nil, signedSess.Detail.FullDescription)
+					return signedSess, true
+				}
+			}
+		}
 		// Retry on /watch when web sign-in cookies exist, or via TVHTML5 OAuth when signed in.
 		if c.webCookie() != "" || c.hasOAuth() {
 			return nil, false
@@ -1296,8 +1323,21 @@ func parseAccountFromDoc(doc map[string]any) Account {
 }
 
 func (c *Client) Account(ctx context.Context) (Account, error) {
+	if cookie := c.webCookie(); cookie != "" {
+		if doc, err := c.postInnerTubeAs(ctx, "account/account_menu", nil, cookie); err == nil {
+			if acc := parseAccountFromDoc(doc); acc.Name != "" || acc.Handle != "" {
+				c.mu.Lock()
+				c.session.Account = acc
+				c.mu.Unlock()
+				return acc, nil
+			}
+		}
+	}
 	tok, gen := c.oauthSession()
 	if !hasOAuthSession(tok) {
+		if c.webCookie() != "" {
+			return c.CurrentAccount(), nil
+		}
 		return Account{}, ErrNeedLogin
 	}
 	return c.accountForSession(ctx, gen)

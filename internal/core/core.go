@@ -427,7 +427,27 @@ func (c *Core) signInMode(m Mode) adapter {
 	if !ok {
 		return nil
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(c.env.profileDir), filepath.FromSlash(f))); err != nil {
+	hasSaved := false
+	if _, err := os.Stat(filepath.Join(filepath.Dir(c.env.profileDir), filepath.FromSlash(f))); err == nil {
+		hasSaved = true
+	}
+	if !hasSaved && c.env.exposeMediaHTTP {
+		switch m {
+		case ModeTikTok:
+			if _, err := os.Stat(filepath.Join(c.env.profileDirFor("tiktok"), "cookies.json")); err == nil {
+				hasSaved = true
+			}
+		case ModeYouTube:
+			ytDir := c.env.profileDirFor("youtube")
+			for _, fn := range []string{"youtube-cookies.txt", "youtube-session.json"} {
+				if _, err := os.Stat(filepath.Join(ytDir, fn)); err == nil {
+					hasSaved = true
+					break
+				}
+			}
+		}
+	}
+	if !hasSaved {
 		return nil
 	}
 	a, _ := c.modeLocked(m)

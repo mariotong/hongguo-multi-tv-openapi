@@ -1235,6 +1235,9 @@ func (c *Client) getJSONOrPage(path, q string, v interface{ code() int }) error 
 		return fmt.Errorf("dy: %s: %w", path, err)
 	}
 	if s := v.code(); s != 0 {
+		if s == 8 || (s == 5 && strings.Contains(path, "/listcollection/")) {
+			return ErrNeedLogin
+		}
 		return fmt.Errorf("dy: %s: status %d", path, s)
 	}
 	return nil
@@ -1254,6 +1257,9 @@ func (c *Client) callJSON(method, path, extra, body string, v interface{ code() 
 		return fmt.Errorf("dy: %s: %w", path, err)
 	}
 	if s := v.code(); s != 0 {
+		if s == 8 || (s == 5 && strings.Contains(path, "/listcollection/")) {
+			return ErrNeedLogin
+		}
 		return fmt.Errorf("dy: %s: status %d", path, s)
 	}
 	return nil

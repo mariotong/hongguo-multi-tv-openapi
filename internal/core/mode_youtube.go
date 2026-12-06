@@ -43,9 +43,13 @@ type ytMode struct {
 
 func newYTMode(e *env) (adapter, error) {
 	av1 := media.SupportsAV1Hardware()
+	profDir := e.profileDir
+	if e.exposeMediaHTTP {
+		profDir = e.profileDirFor("youtube")
+	}
 	cfg := yt.Config{
-		ProfileDir: e.profileDir, // where a companion's youtube-session.json lands
-		WebCookies: ytWebCookies(e.profileDir),
+		ProfileDir: profDir, // where youtube-session.json / youtube-cookies.txt lands
+		WebCookies: ytWebCookies(profDir),
 		ProxyURL:   strings.TrimSpace(e.settings.Get().ProxyURL),
 		AllowAV1:   av1,
 		PreferH264: !av1,
@@ -81,8 +85,12 @@ func (m *ytMode) Info(context.Context) ModeInfo {
 }
 
 // noOverseasProxy tells whether neither the settings nor the system give a
-// proxy, which YouTube and TikTok need from China.
+// proxy, which YouTube and TikTok need from China. On an overseas OpenAPI
+// server (exposeMediaHTTP), direct egress works without a client proxy.
 func noOverseasProxy(e *env) bool {
+	if e.exposeMediaHTTP {
+		return false
+	}
 	return strings.TrimSpace(e.settings.Get().ProxyURL) == "" && netproxy.System("https") == nil
 }
 
@@ -737,8 +745,48 @@ func (m *ytMode) Interact(ctx context.Context, in Interaction) (PlayActions, err
 	return act, nil
 }
 
+func (m *ytMode) profileDir() string {
+	if m.e.exposeMediaHTTP {
+		return m.e.profileDirFor("youtube")
+	}
+	return m.e.profileDir
+}
+
 func (m *ytMode) Auth(context.Context) AuthState {
-	return AuthState{SignedIn: m.svc.HasSession(), Account: m.svc.CurrentAccount().Name, CanQR: true}
+	return AuthState{SignedIn: m.svc.HasSession(), Account: m.svc.CurrentAccount().Name, CanQR: true, CanImport: true}
+}
+
+func (m *ytMode) ImportAuth(ctx context.Context, raw []byte) (AuthState, error) {
+	formatted, err := yt.ParseImportedWebCookies(string(raw))
+	if err != nil {
+		return AuthState{}, errBadRequest(err.Error())
+	}
+	dir := m.profileDir()
+	if dir == "" {
+		return AuthState{}, errBadRequest("服务端未配置数据目录，无法保存 YouTube Cookie")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return AuthState{}, err
+	}
+	tmp := filepath.Join(dir, ytWebCookiesFile+".tmp")
+	dst := filepath.Join(dir, ytWebCookiesFile)
+	if err := os.WriteFile(tmp, []byte(formatted+"\n"), 0o600); err != nil {
+		return AuthState{}, err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return AuthState{}, err
+	}
+	if hp := m.e.headlessPool(); hp != nil {
+		hp.reset(m.e.profileDirFor("youtube"), "youtube", false)
+	}
+	actx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	acc, _ := m.svc.Account(actx)
+	cancel()
+	name := acc.Name
+	if name == "" {
+		name = acc.Handle
+	}
+	return AuthState{SignedIn: true, Account: name, CanQR: true, CanImport: true}, nil
 }
 
 func (m *ytMode) QRStart(ctx context.Context) (QRStart, error) {
@@ -786,7 +834,15 @@ func (m *ytMode) QRPoll(ctx context.Context, sid string) (QRPoll, error) {
 	return QRPoll{Status: QRWaiting, Message: r.Message}, nil
 }
 
-func (m *ytMode) Logout(context.Context) error { return m.svc.Logout() }
+func (m *ytMode) Logout(context.Context) error {
+	if dir := m.profileDir(); dir != "" {
+		_ = os.Remove(filepath.Join(dir, ytWebCookiesFile))
+	}
+	if hp := m.e.headlessPool(); hp != nil {
+		hp.reset(m.e.profileDirFor("youtube"), "youtube", true)
+	}
+	return m.svc.Logout()
+}
 
 func (m *ytMode) Recent(ctx context.Context) ([]hub.Item, error) {
 	if !m.svc.HasSession() {

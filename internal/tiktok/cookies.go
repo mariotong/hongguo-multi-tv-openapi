@@ -22,15 +22,30 @@ var (
 // It accepts Cookie-Editor JSON arrays, Netscape cookies.txt exports,
 // Chrome/Edge DevTools "Copy as cURL" commands, or raw "Cookie: k=v; ..." headers.
 func ParseImportedCookies(raw string) ([]dy.Cookie, error) {
+	cs, err := ParseCookieInput(raw, "tiktok.com")
+	if err != nil {
+		return nil, err
+	}
+	if !LoggedIn(cs) {
+		return nil, errors.New("未检测到 TikTok 登录凭据（缺少 sessionid / sessionid_ss / sid_tt，请确认已在浏览器登录并复制含 HttpOnly 的 Cookie 或使用「以 cURL 复制」）")
+	}
+	return cs, nil
+}
+
+// ParseCookieInput parses browser cookies from JSON arrays, Netscape cookies.txt,
+// DevTools "Copy as cURL" commands, or raw Cookie headers for siteDomain (e.g. "tiktok.com" or "douyin.com").
+func ParseCookieInput(raw, siteDomain string) ([]dy.Cookie, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, errors.New("请先粘贴 Cookie 或 Copy as cURL 内容")
 	}
+	siteDomain = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(siteDomain)), ".")
+	dotDomain := "." + siteDomain
 
 	var cs []dy.Cookie
 	switch {
 	case strings.HasPrefix(s, "[") || strings.HasPrefix(s, "{"):
-		parsed, err := parseCookieJSON(s)
+		parsed, err := parseCookieJSONFor(s, siteDomain)
 		if err != nil {
 			return nil, fmt.Errorf("JSON Cookie 格式无效：%w", err)
 		}
@@ -38,21 +53,18 @@ func ParseImportedCookies(raw string) ([]dy.Cookie, error) {
 	case looksLikeCurl(s):
 		header := extractCurlCookie(s)
 		if header == "" {
-			return nil, errors.New("未在 cURL 命令中找到 cookie（请右键已登录的 tiktok.com 请求选择「以 cURL (bash) 复制」）")
+			return nil, fmt.Errorf("未在 cURL 命令中找到 cookie（请右键已登录的 %s 请求选择「以 cURL 复制」）", siteDomain)
 		}
-		cs = parseCookieHeader(header)
+		cs = parseCookieHeaderFor(header, dotDomain)
 	case looksLikeNetscape(s):
-		cs = parseNetscapeCookies(s)
+		cs = parseNetscapeCookiesFor(s, siteDomain)
 	default:
-		cs = parseCookieHeader(s)
+		cs = parseCookieHeaderFor(s, dotDomain)
 	}
 
-	cs = normalizeTikTokCookies(cs)
+	cs = normalizeCookiesFor(cs, siteDomain, dotDomain)
 	if len(cs) == 0 {
 		return nil, errors.New("未解析到有效的 Cookie")
-	}
-	if !LoggedIn(cs) {
-		return nil, errors.New("未检测到 TikTok 登录凭据（缺少 sessionid / sessionid_ss / sid_tt，请确认已在浏览器登录并复制含 HttpOnly 的 Cookie 或使用「以 cURL 复制」）")
 	}
 	return cs, nil
 }
@@ -107,7 +119,7 @@ func looksLikeNetscape(s string) bool {
 	return false
 }
 
-func parseNetscapeCookies(s string) []dy.Cookie {
+func parseNetscapeCookiesFor(s, siteDomain string) []dy.Cookie {
 	var out []dy.Cookie
 	for _, line := range strings.Split(s, "\n") {
 		line = strings.TrimSpace(line)
@@ -126,7 +138,7 @@ func parseNetscapeCookies(s string) []dy.Cookie {
 			continue
 		}
 		domain := strings.TrimSpace(parts[0])
-		if domain != "" && !strings.Contains(strings.ToLower(domain), "tiktok.com") {
+		if domain != "" && siteDomain != "" && !strings.Contains(strings.ToLower(domain), siteDomain) {
 			continue
 		}
 		exp, _ := strconv.ParseInt(strings.TrimSpace(parts[4]), 10, 64)
@@ -154,7 +166,7 @@ type rawJSONCookie struct {
 	HTTPOnly       bool    `json:"httpOnly"`
 }
 
-func parseCookieJSON(s string) ([]dy.Cookie, error) {
+func parseCookieJSONFor(s, siteDomain string) ([]dy.Cookie, error) {
 	var raw []rawJSONCookie
 	if strings.HasPrefix(s, "[") {
 		if err := json.Unmarshal([]byte(s), &raw); err != nil {
@@ -171,7 +183,7 @@ func parseCookieJSON(s string) ([]dy.Cookie, error) {
 	}
 	out := make([]dy.Cookie, 0, len(raw))
 	for _, r := range raw {
-		if r.Domain != "" && !strings.Contains(strings.ToLower(r.Domain), "tiktok.com") {
+		if r.Domain != "" && siteDomain != "" && !strings.Contains(strings.ToLower(r.Domain), siteDomain) {
 			continue
 		}
 		exp := r.Expires
@@ -191,7 +203,7 @@ func parseCookieJSON(s string) ([]dy.Cookie, error) {
 	return out, nil
 }
 
-func parseCookieHeader(s string) []dy.Cookie {
+func parseCookieHeaderFor(s, dotDomain string) []dy.Cookie {
 	s = strings.TrimSpace(s)
 	low := strings.ToLower(s)
 	if strings.HasPrefix(low, "cookie:") {
@@ -217,7 +229,7 @@ func parseCookieHeader(s string) []dy.Cookie {
 		out = append(out, dy.Cookie{
 			Name:     name,
 			Value:    val,
-			Domain:   ".tiktok.com",
+			Domain:   dotDomain,
 			Path:     "/",
 			Secure:   true,
 			HTTPOnly: isLikelyHTTPOnly(name),
@@ -235,7 +247,7 @@ func isLikelyHTTPOnly(name string) bool {
 	}
 }
 
-func normalizeTikTokCookies(in []dy.Cookie) []dy.Cookie {
+func normalizeCookiesFor(in []dy.Cookie, siteDomain, dotDomain string) []dy.Cookie {
 	defaultExp := time.Now().Add(90 * 24 * time.Hour).Unix()
 	seen := make(map[string]int, len(in))
 	out := make([]dy.Cookie, 0, len(in))
@@ -245,8 +257,8 @@ func normalizeTikTokCookies(in []dy.Cookie) []dy.Cookie {
 		if ck.Name == "" || ck.Value == "" {
 			continue
 		}
-		if ck.Domain == "" || !strings.Contains(strings.ToLower(ck.Domain), "tiktok.com") {
-			ck.Domain = ".tiktok.com"
+		if ck.Domain == "" || (siteDomain != "" && !strings.Contains(strings.ToLower(ck.Domain), siteDomain)) {
+			ck.Domain = dotDomain
 		}
 		if ck.Path == "" {
 			ck.Path = "/"

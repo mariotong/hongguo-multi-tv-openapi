@@ -97,15 +97,19 @@ func (m *dyMode) Info(context.Context) ModeInfo {
 	return ModeInfo{Ready: true, SignedIn: m.signedIn()}
 }
 
-func dyErr(err error) error {
+func (m *dyMode) dyErr(err error) error {
 	var ce *Error
 	switch {
 	case err == nil || errors.As(err, &ce):
 		return err
 	case errors.Is(err, dy.ErrNeedLogin):
-		return ErrNeedLogin("抖音未登录：请到「设置 → 账号」网页登录，或在手机扫码助手导入 Cookie")
+		m.mu.Lock()
+		m.cookieSignedIn = false
+		m.secUID = ""
+		m.mu.Unlock()
+		return ErrNeedLogin("抖音登录态已失效或未登录：请打开「手机扫码助手」导入最新 Cookie")
 	case errors.Is(err, dy.ErrVerify):
-		return ErrNeedCompanion("抖音触发风控验证：请在「设置 → 账号」重新网页登录或导入最新 Cookie")
+		return ErrNeedCompanion("抖音触发风控验证：请在手机扫码助手重新导入最新 Cookie")
 	}
 	return err
 }
@@ -186,7 +190,7 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		}
 		secUID, err := m.selfSecUID()
 		if err != nil {
-			return FeedPage{}, dyErr(err)
+			return FeedPage{}, m.dyErr(err)
 		}
 		start = func() dy.Pager[dy.Video] { return m.c.Liked(secUID) }
 		key = "likes:" + secUID
@@ -230,7 +234,7 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 				next = cur
 				break
 			}
-			return FeedPage{}, dyErr(err)
+			return FeedPage{}, m.dyErr(err)
 		}
 		for _, card := range shortCards(m.e, ModeDouyin, m.videos, vs, skipLive) {
 			if !seen[card.ID] {
@@ -253,7 +257,7 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 func (m *dyMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
 	vs, next, err := m.pages.page(ctx, "search:"+q, cursor, func() dy.Pager[dy.Video] { return m.c.Search(q) })
 	if err != nil {
-		return SearchSection{}, dyErr(err)
+		return SearchSection{}, m.dyErr(err)
 	}
 	return SearchSection{Items: shortCards(m.e, ModeDouyin, m.videos, vs, false), NextCursor: next}, nil
 }
@@ -296,7 +300,7 @@ func (m *dyMode) video(ctx context.Context, id string) (dy.Video, error) {
 func (m *dyMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	v, err := m.video(ctx, q.ID)
 	if err != nil {
-		return Detail{}, dyErr(err)
+		return Detail{}, m.dyErr(err)
 	}
 	return shortDetail(m.e, ModeDouyin, v, m.signedIn()), nil
 }
@@ -304,7 +308,7 @@ func (m *dyMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 func (m *dyMode) Comments(ctx context.Context, id, cursor string) (CommentPage, error) {
 	cs, next, err := m.notes.page(ctx, "comments:"+id, cursor, func() dy.Pager[dy.Comment] { return m.c.Comments(id) })
 	if err != nil {
-		return CommentPage{}, dyErr(err)
+		return CommentPage{}, m.dyErr(err)
 	}
 	return shortComments(m.e, ModeDouyin, cs, next), nil
 }
@@ -312,19 +316,19 @@ func (m *dyMode) Comments(ctx context.Context, id, cursor string) (CommentPage, 
 func (m *dyMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (PlaySession, error) {
 	v, err := m.video(ctx, req.ID)
 	if err != nil {
-		return PlaySession{}, dyErr(err)
+		return PlaySession{}, m.dyErr(err)
 	}
 	s := shortSession(m.e, ModeDouyin, v, m.signedIn())
 	if v.Live != nil {
 		rid := strings.TrimPrefix(cardID(v), "live:")
 		if err := playLive(ctx, scope, &s, v, req.Quality, media.StreamOptions{Headers: dyLiveHeaders}); err != nil {
-			return PlaySession{}, dyErr(err)
+			return PlaySession{}, m.dyErr(err)
 		}
 		s.Danmaku = DanmakuInfo{Supported: true, Mode: "live", WSEndpoint: "/api/v1/danmaku/ws?source=douyin&roomId=" + rid}
 		return s, nil
 	}
 	if err := playVOD(ctx, scope, &s, v, req.Quality, media.StreamOptions{Headers: dyVideoHeaders}); err != nil {
-		return PlaySession{}, dyErr(err)
+		return PlaySession{}, m.dyErr(err)
 	}
 	s.Danmaku = DanmakuInfo{Supported: true, Mode: "vod", Endpoint: "/api/v1/danmaku?source=douyin&id=" + v.ID}
 	return s, nil
@@ -340,7 +344,7 @@ const (
 func (m *dyMode) Danmaku(ctx context.Context, id string, _, seg int) ([]DanmakuItem, error) {
 	v, err := m.video(ctx, id)
 	if err != nil {
-		return nil, dyErr(err)
+		return nil, m.dyErr(err)
 	}
 	from := time.Duration(seg) * dyDanmakuSeg
 	length := v.Duration
@@ -368,7 +372,7 @@ func (m *dyMode) Danmaku(ctx context.Context, id string, _, seg int) ([]DanmakuI
 	for i := range windows {
 		if errs[i] != nil {
 			if failed++; failed == len(windows) {
-				return nil, dyErr(errs[0])
+				return nil, m.dyErr(errs[0])
 			}
 		}
 		for _, d := range got[i] {
@@ -384,7 +388,7 @@ func (m *dyMode) LiveDanmaku(ctx context.Context, roomID string, connected func(
 		if errors.Is(err, dy.ErrLiveEnded) {
 			return errNotFound("主播已下播")
 		}
-		return dyErr(err)
+		return m.dyErr(err)
 	}
 	poll := m.c.LivePoll(*v.Live)
 	connected()
@@ -445,7 +449,7 @@ func (m *dyMode) Interact(ctx context.Context, in Interaction) (PlayActions, err
 		return PlayActions{}, ErrUnsupported("抖音没有这个操作：" + in.Action)
 	}
 	if err != nil {
-		return PlayActions{}, dyErr(err)
+		return PlayActions{}, m.dyErr(err)
 	}
 	if v.ID != "" {
 		m.videos.put(cardID(v), v)
@@ -486,7 +490,7 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 	var cs []dy.Cookie
 	if json.Unmarshal(raw, &cs) != nil || len(cs) == 0 {
 		var err error
-		if cs, err = tiktok.ParseImportedCookies(string(raw)); err != nil {
+		if cs, err = tiktok.ParseCookieInput(string(raw), "douyin.com"); err != nil {
 			return AuthState{}, errBadRequest("Cookie 格式不对：" + err.Error())
 		}
 	}
